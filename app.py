@@ -1,20 +1,37 @@
+"""Speed Bar: Square -> Star TSP100IV SK label engine (CloudPRNT).
+
+Label layout (40 mm linerless roll, printer "Printable Area" = 32 mm):
+  line 1  customer name, centred
+  line 2  short rotating message, centred, italic
+  line 3  drink instructions, one line, FIXED HEIGHT (long orders get narrower letters):
+          1/2|3/4 full -> ST|W -> [milk] (white on black, nothing for Full Cream)
+          -> syrup (C/V/H) -> D (decaf, underlined) -> drink (C, F, L, SB, PL, LB ...)
+          -> ! (extra hot) -> sugar / Equal (smaller, lowered)
+  line 4  extras and notes on the left, WARM / ICED on the right
+"""
 import os
+import re
 import io
 import json
 import hmac
 import base64
+import random
 import hashlib
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import httpx
 from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi.responses import HTMLResponse
 from PIL import Image, ImageDraw, ImageFont
 from dotenv import load_dotenv
 
 load_dotenv()
+
+VERSION = "0.7.0"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -23,23 +40,66 @@ WEBHOOK_SIGNATURE_KEY = os.getenv("SQUARE_WEBHOOK_SIGNATURE_KEY", "")
 WEBHOOK_URL = os.getenv("SQUARE_WEBHOOK_URL", "")
 LOCATION_ID = os.getenv("SQUARE_LOCATION_ID", "")
 MILK_MODIFIER_LIST_IDS = {x.strip() for x in os.getenv("MILK_MODIFIER_LIST_IDS", "").split(",") if x.strip()}
-
-PRINT_WIDTH = int(os.getenv("PRINT_WIDTH_DOTS", "256"))
-MIN_HEIGHT = int(os.getenv("MIN_LABEL_HEIGHT_DOTS", "195"))
-COMMON_MAX_FONT = int(os.getenv("COMMON_MAX_FONT_PX", "64"))
-COMMON_MIN_FONT = int(os.getenv("COMMON_MIN_FONT_PX", "30"))
-SEGMENT_GAP_DOTS = int(os.getenv("SEGMENT_GAP_DOTS", "4"))
-LINE_GAP_DOTS = int(os.getenv("LINE_GAP_DOTS", "6"))
-MILK_FONT_SCALE = float(os.getenv("MILK_FONT_SCALE", "1.12"))
-
-FONT_BLACK_PATH = os.getenv("FONT_BLACK", "")
-FONT_BOLD_PATH = os.getenv("FONT_BOLD", "")
 STAR_PRINTER_MAC = os.getenv("STAR_PRINTER_MAC", "").lower().replace("-", ":")
+ADMIN_KEY = os.getenv("ADMIN_KEY", "")
 
-DB = Path(__file__).with_name("speedbar.sqlite3")
-app = FastAPI(title="Speed Bar Square → Star Label Engine", version="0.6.0")
+# Only these Square categories get a label (empty = every item).
+LABEL_CATEGORIES = {
+    x.strip().upper() for x in os.getenv(
+        "LABEL_CATEGORIES",
+        "SB Hot Coffee,SB Hot Drinks,SB Hot Tea,SB Iced Drinks,SB Milkshakes,SB Smoothies,SB Special Drinks",
+    ).split(",") if x.strip()
+}
+# Payments older than this are ignored, so a restart or a printer that was off never prints old orders.
+MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
+
+# ---------------------------------------------------------------- layout
+PRINT_WIDTH = int(os.getenv("PRINT_WIDTH_DOTS", "256"))      # 32 mm at 8 dots/mm
+LABEL_HEIGHT = int(os.getenv("MIN_LABEL_HEIGHT_DOTS", "195"))  # about 24 mm
+TOP_MARGIN = 16        # 2 mm (the printer adds its own 5 mm)
+NAME_MAX = 38
+NAME_MIN = 22
+MSG_SIZE = 20
+MSG_GAP = 13
+BODY_GAP = 16
+LINE_GAP = 10
+TEMP_SIZE = 22
+BODY_BASE = 40         # instruction line is drawn at this size, then fitted
+SEG_GAP = 7            # fixed space between items on the instruction line (~0.9 mm)
+MIN_STRETCH = 1.30     # letters always at least 30% taller than normal
+SUB_SCALE = 0.75       # sugar / Equal smaller...
+SUB_DROP = 0.28        # ...and lowered
+
+HERE = Path(__file__).resolve().parent
+_FONT_DIRS = [HERE, HERE / "fonts", Path("/usr/share/fonts/truetype/dejavu")]
 
 
+def _font_path(name: str) -> str:
+    for d in _FONT_DIRS:
+        p = d / name
+        if p.exists():
+            return str(p)
+    raise RuntimeError(f"Font not found: {name}")
+
+
+NAME_FONT = _font_path("DejaVuSans-Bold.ttf")
+BODY_FONT = _font_path("DejaVuSansCondensed-Bold.ttf")
+MSG_FONT = _font_path("DejaVuSans-Oblique.ttf")
+
+MESSAGES = [
+    "Have a great day!", "Enjoy your coffee!", "Make it a good one!", "You've got this!",
+    "Enjoy every sip!", "Have a lovely day!", "Thanks for coming in!", "Brewed with care",
+    "Made just for you", "Make today count!", "Keep shining!", "Today is yours!",
+    "Go get 'em!", "Sip, smile, repeat", "Stay awesome!", "One sip at a time",
+    "Good things are brewing", "You make our day!", "Enjoy the moment", "Fuel for great days",
+    "Take a moment for you", "Here's to a good day", "Coffee and good vibes", "See you tomorrow!",
+]
+
+DB = HERE / "speedbar.sqlite3"
+app = FastAPI(title="Speed Bar Square -> Star Label Engine", version=VERSION)
+
+
+# ---------------------------------------------------------------- storage
 def db():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -48,19 +108,11 @@ def db():
 
 def init_db():
     with db() as conn:
-        conn.execute("""
-        CREATE TABLE IF NOT EXISTS processed_events(
-            event_id TEXT PRIMARY KEY,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )""")
-        conn.execute("""
-        CREATE TABLE IF NOT EXISTS catalog_modifier_cache(
-            modifier_id TEXT PRIMARY KEY,
-            modifier_list_id TEXT,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )""")
-        conn.execute("""
-        CREATE TABLE IF NOT EXISTS print_jobs(
+        conn.execute("""CREATE TABLE IF NOT EXISTS processed_events(
+            event_id TEXT PRIMARY KEY, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS catalog_cache(
+            key TEXT PRIMARY KEY, value TEXT, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS print_jobs(
             id TEXT PRIMARY KEY,
             order_id TEXT NOT NULL,
             line_uid TEXT NOT NULL,
@@ -69,8 +121,7 @@ def init_db():
             state TEXT NOT NULL DEFAULT 'READY',
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             printed_at DATETIME,
-            UNIQUE(order_id, line_uid, unit_index)
-        )""")
+            UNIQUE(order_id, line_uid, unit_index))""")
 
 
 @app.on_event("startup")
@@ -78,456 +129,558 @@ def startup():
     init_db()
 
 
-def verify_square_signature(raw_body: bytes, signature: str) -> bool:
-    if not WEBHOOK_SIGNATURE_KEY or not WEBHOOK_URL:
-        return False
-    msg = WEBHOOK_URL.encode("utf-8") + raw_body
-    digest = hmac.new(
-        WEBHOOK_SIGNATURE_KEY.encode("utf-8"),
-        msg,
-        hashlib.sha256
-    ).digest()
-    expected = base64.b64encode(digest).decode("ascii")
-    return hmac.compare_digest(expected, signature or "")
+def cache_get(key: str):
+    with db() as conn:
+        row = conn.execute("SELECT value FROM catalog_cache WHERE key=?", (key,)).fetchone()
+    return json.loads(row["value"]) if row else None
 
 
-async def square_get(path: str):
-    if not ACCESS_TOKEN:
-        raise RuntimeError("SQUARE_ACCESS_TOKEN is not configured")
-    headers = {
-        "Authorization": f"Bearer {ACCESS_TOKEN}",
-        "Square-Version": API_VERSION,
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=12) as client:
-        r = await client.get(f"{SQUARE_BASE_URL}{path}", headers=headers)
-        r.raise_for_status()
-        return r.json()
+def cache_set(key: str, value):
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO catalog_cache(key, value) VALUES (?,?)", (key, json.dumps(value)))
 
 
 def event_seen(event_id: str) -> bool:
     with db() as conn:
-        return bool(conn.execute(
-            "SELECT 1 FROM processed_events WHERE event_id=?", (event_id,)
-        ).fetchone())
+        return bool(conn.execute("SELECT 1 FROM processed_events WHERE event_id=?", (event_id,)).fetchone())
 
 
 def mark_event(event_id: str):
     with db() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO processed_events(event_id) VALUES (?)",
-            (event_id,)
-        )
+        conn.execute("INSERT OR IGNORE INTO processed_events(event_id) VALUES (?)", (event_id,))
 
 
-async def modifier_list_id(modifier_id: str) -> Optional[str]:
-    if not modifier_id:
-        return None
+# ---------------------------------------------------------------- Square
+def verify_square_signature(raw_body: bytes, signature: str) -> bool:
+    if not WEBHOOK_SIGNATURE_KEY or not WEBHOOK_URL:
+        return False
+    digest = hmac.new(WEBHOOK_SIGNATURE_KEY.encode(), WEBHOOK_URL.encode() + raw_body, hashlib.sha256).digest()
+    return hmac.compare_digest(base64.b64encode(digest).decode("ascii"), signature or "")
 
-    with db() as conn:
-        row = conn.execute(
-            "SELECT modifier_list_id FROM catalog_modifier_cache WHERE modifier_id=?",
-            (modifier_id,)
-        ).fetchone()
-        if row:
-            return row["modifier_list_id"]
 
-    data = await square_get(f"/v2/catalog/object/{modifier_id}")
+def _headers():
+    if not ACCESS_TOKEN:
+        raise RuntimeError("SQUARE_ACCESS_TOKEN is not configured")
+    return {"Authorization": f"Bearer {ACCESS_TOKEN}", "Square-Version": API_VERSION,
+            "Content-Type": "application/json"}
+
+
+async def square_get(path: str):
+    async with httpx.AsyncClient(timeout=12) as client:
+        r = await client.get(f"{SQUARE_BASE_URL}{path}", headers=_headers())
+        r.raise_for_status()
+        return r.json()
+
+
+async def square_post(path: str, body: dict):
+    async with httpx.AsyncClient(timeout=12) as client:
+        r = await client.post(f"{SQUARE_BASE_URL}{path}", headers=_headers(), json=body)
+        r.raise_for_status()
+        return r.json()
+
+
+async def catalog_object(object_id: str) -> dict:
+    """Catalog object plus its related objects, cached."""
+    key = f"obj:{object_id}"
+    hit = cache_get(key)
+    if hit is not None:
+        return hit
+    data = await square_get(f"/v2/catalog/object/{object_id}?include_related_objects=true")
+    cache_set(key, data)
+    return data
+
+
+async def modifier_list(modifier_id: str) -> tuple[Optional[str], str]:
+    """(modifier list id, modifier list name) for a modifier."""
+    data = await catalog_object(modifier_id)
+    mlid = ((data.get("object") or {}).get("modifier_data") or {}).get("modifier_list_id")
+    if not mlid:
+        return None, ""
+    for rel in data.get("related_objects") or []:
+        if rel.get("id") == mlid:
+            return mlid, (rel.get("modifier_list_data") or {}).get("name", "")
+    lst = await catalog_object(mlid)
+    return mlid, ((lst.get("object") or {}).get("modifier_list_data") or {}).get("name", "")
+
+
+async def item_categories(variation_id: str) -> set[str]:
+    """Upper-case names of the categories of the item that owns this variation."""
+    data = await catalog_object(variation_id)
     obj = data.get("object") or {}
-    mlid = (obj.get("modifier_data") or {}).get("modifier_list_id")
+    item = None
+    if obj.get("type") == "ITEM":
+        item = obj
+    else:
+        item_id = (obj.get("item_variation_data") or {}).get("item_id")
+        for rel in data.get("related_objects") or []:
+            if rel.get("id") == item_id:
+                item = rel
+        if item is None and item_id:
+            item = (await catalog_object(item_id)).get("object") or {}
+    idata = (item or {}).get("item_data") or {}
+    ids = [c.get("id") for c in idata.get("categories") or [] if c.get("id")]
+    if idata.get("category_id"):
+        ids.append(idata["category_id"])
+    if (idata.get("reporting_category") or {}).get("id"):
+        ids.append(idata["reporting_category"]["id"])
+    names = set()
+    for cid in dict.fromkeys(ids):
+        cobj = (await catalog_object(cid)).get("object") or {}
+        name = (cobj.get("category_data") or {}).get("name")
+        if name:
+            names.add(name.strip().upper())
+    return names
 
-    if mlid:
-        with db() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO catalog_modifier_cache(modifier_id, modifier_list_id) VALUES (?,?)",
-                (modifier_id, mlid)
-            )
-    return mlid
 
-
-def customer_name(order: dict) -> str:
+async def customer_name(order: dict) -> str:
     if order.get("ticket_name"):
         return str(order["ticket_name"]).strip().upper()
-
     for f in order.get("fulfillments") or []:
         for key in ("pickup_details", "delivery_details", "shipment_details", "in_store_details"):
-            details = f.get(key) or {}
-            recipient = details.get("recipient") or {}
-            name = recipient.get("display_name")
+            name = ((f.get(key) or {}).get("recipient") or {}).get("display_name")
             if name:
                 return str(name).strip().upper()
-    return "ORDER"
-
-
-def font(path: str, size: int):
-    candidates = [
-        path,
-        "/usr/share/fonts/truetype/msttcorefonts/Arial_Black.ttf",
-        "/usr/share/fonts/truetype/msttcorefonts/Arial_Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]
-    for p in candidates:
-        if p and Path(p).exists():
-            return ImageFont.truetype(p, size=size)
-    return ImageFont.load_default()
-
-
-def metrics(draw, text, fnt):
-    if not text:
-        return 0, 0
-    box = draw.textbbox((0, 0), text, font=fnt, anchor="lt")
-    return box[2] - box[0], box[3] - box[1]
-
-
-def segment_width(draw, seg, code_font, milk_font):
-    use_font = milk_font if seg.get("milk") else code_font
-    w, _ = metrics(draw, seg["text"], use_font)
-    return w
-
-
-def choose_primary_fonts(draw, name: str, segments: list, width: int):
-    """
-    Lines 1 and 2 share the same base font size.
-    We choose the largest size that fits the customer name and at least the
-    first code segment on line 2. We do NOT shrink line 2 merely to force all
-    modifiers onto it; overflow goes to line 3 instead.
-    """
-    for size in range(COMMON_MAX_FONT, COMMON_MIN_FONT - 1, -1):
-        f_name = font(FONT_BLACK_PATH, size)
-        f_code = font(FONT_BOLD_PATH, size)
-        milk_size = max(size, int(round(size * MILK_FONT_SCALE)))
-        f_milk = font(FONT_BOLD_PATH, milk_size)
-
-        name_w, _ = metrics(draw, name, f_name)
-        if name_w > width:
-            continue
-
-        if segments:
-            first_w = segment_width(draw, segments[0], f_code, f_milk)
-            if first_w > width:
-                continue
-
-        return f_name, f_code, f_milk, size
-
-    base = COMMON_MIN_FONT
-    return (
-        font(FONT_BLACK_PATH, base),
-        font(FONT_BOLD_PATH, base),
-        font(FONT_BOLD_PATH, max(base, int(round(base * MILK_FONT_SCALE)))),
-        base,
-    )
-
-
-def split_primary_and_overflow(draw, segments, code_font, milk_font, width):
-    """Pack as many complete modifier blocks as possible onto line 2."""
-    line2, line3 = [], []
-    used = 0
-
-    for seg in segments:
-        seg_w = segment_width(draw, seg, code_font, milk_font)
-        gap = SEGMENT_GAP_DOTS if line2 else 0
-        if not line3 and (not line2 or used + gap + seg_w <= width):
-            if line2:
-                used += SEGMENT_GAP_DOTS
-            line2.append(seg.copy())
-            used += seg_w
-        else:
-            line3.append(seg.copy())
-
-    return line2, line3
-
-
-def choose_overflow_fonts(draw, segments, width):
-    """Line 3 gets its own largest possible font, independent of line 2."""
-    if not segments:
-        return None, None, None
-
-    for size in range(COMMON_MAX_FONT, COMMON_MIN_FONT - 1, -1):
-        f_code = font(FONT_BOLD_PATH, size)
-        f_milk = font(FONT_BOLD_PATH, max(size, int(round(size * MILK_FONT_SCALE))))
-        total = 0
-        for idx, seg in enumerate(segments):
-            total += segment_width(draw, seg, f_code, f_milk)
-            if idx < len(segments) - 1:
-                total += SEGMENT_GAP_DOTS
-        if total <= width:
-            return f_code, f_milk, size
-
-    # Absolute fallback: keep line 2 unchanged and shrink only line 3.
-    for size in range(COMMON_MIN_FONT - 1, 11, -1):
-        f_code = font(FONT_BOLD_PATH, size)
-        f_milk = font(FONT_BOLD_PATH, max(size, int(round(size * MILK_FONT_SCALE))))
-        total = 0
-        for idx, seg in enumerate(segments):
-            total += segment_width(draw, seg, f_code, f_milk)
-            if idx < len(segments) - 1:
-                total += SEGMENT_GAP_DOTS
-        if total <= width:
-            return f_code, f_milk, size
-
-    return font(FONT_BOLD_PATH, 12), font(FONT_BOLD_PATH, max(12, int(round(12 * MILK_FONT_SCALE)))), 12
-
-
-def line_font_metrics(line, code_font, milk_font):
-    ascents, descents = [], []
-    for seg in line:
-        use_font = milk_font if seg.get("milk") else code_font
+    if order.get("customer_id"):
         try:
-            ascent, descent = use_font.getmetrics()
-        except AttributeError:
-            ascent, descent = use_font.size, 0
-        ascents.append(ascent)
-        descents.append(descent)
-    max_ascent = max(ascents) if ascents else code_font.size
-    max_descent = max(descents) if descents else 0
-    return max_ascent, max_descent, max_ascent + max_descent
+            c = (await square_get(f"/v2/customers/{order['customer_id']}")).get("customer") or {}
+            name = c.get("given_name") or c.get("nickname") or c.get("family_name")
+            if name:
+                return str(name).strip().upper()
+        except Exception:
+            pass
+    return ""
 
 
-def draw_code_line(draw, line, y, code_font, milk_font):
-    max_ascent, max_descent, line_h = line_font_metrics(line, code_font, milk_font)
-    baseline_y = y + max_ascent
-    x = 0
-    for idx, seg in enumerate(line):
-        txt = seg["text"]
-        use_font = milk_font if seg.get("milk") else code_font
-        seg_w, _ = metrics(draw, txt, use_font)
-        if seg.get("milk"):
-            draw.rectangle([x, y, x + seg_w - 1, y + line_h - 1], fill=0)
-            draw.text((x, baseline_y), txt, fill=255, font=use_font, anchor="ls")
+# ---------------------------------------------------------------- abbreviations
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip().upper())
+
+
+FILL = {"3/4 FULL": "¾", "1/2 FULL": "½"}
+STRENGTH = {"STRONG": "ST", "WEAK": "W"}
+SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "H"}
+MILK = {"SKIM": "S", "ALMOND": "ALM", "OAT": "OAT", "SOY": "SOY", "LACTOSE FREE": "Ⓩ",
+        "LEMON": "LEMON", "WATER": "WATER"}
+TEMP = {"WARM": "WARM", "ICED / CUP": "ICED", "ICED": "ICED"}
+EXTRA_HOT = {"! EXTRA HOT", "EXTRA HOT", "!"}
+EXTRAS = {"NO LID / BYO": "BYO", "HERE": "HERE"}
+SWEET_RE = re.compile(r"^(1/2|\d+)\s*(SUGARS?|EQUALS?|HONEY)$")
+SIZE_WORDS = {"REG", "REGULAR", "LARGE", "LRG", "SMALL", "SML", "SM", "LG"}
+# order matters: first match wins
+DRINKS = [
+    ("CHAI", "CHAI"), ("MATCHA", "MATCHA"), ("MASALA", "MASALA"), ("MOCHA", "MOCHA"),
+    ("FLAT WHITE", "F"), ("FW", "F"), ("CAPPUCCINO", "C"), ("CAPUCCINO", "C"), ("CAP", "C"),
+    ("LATTE", "L"), ("PICCOLO", "PL"), ("LONG BLACK", "LB"), ("LB", "LB"),
+    ("ESPRESSO", "SB"), ("SHORT BLACK", "SB"),
+]
+
+
+def drink_code(item_name: str, variation_name: str = "") -> tuple[str, bool]:
+    """(drink code, iced?) from the Square item name."""
+    words = [w for w in re.split(r"[\s()]+", norm(item_name)) if w and w not in SIZE_WORDS]
+    iced = bool(words) and words[0] == "ICED"
+    if iced:
+        words = words[1:]
+    text = " ".join(words)
+    for key, code in DRINKS:
+        if re.search(rf"(^|\s){re.escape(key)}(\s|$)", text):
+            return code, iced
+    return text, iced
+
+
+def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str], list[str]]:
+    """Segments for line 3, WARM/ICED, and extras for line 4.
+    mods: [{"name": str, "list_name": str, "is_milk": bool}]"""
+    fill, strength = None, None
+    milks, syrups, sweets, extras = [], [], [], []
+    decaf = extra_hot = False
+    temp = None
+
+    code, iced = drink_code(item.get("name") or "", item.get("variation_name") or "")
+    if iced:
+        temp = "ICED"
+
+    for m in mods:
+        n = norm(m["name"])
+        if not n:
+            continue
+        if n in FILL:
+            fill = FILL[n]
+        elif n in STRENGTH:
+            strength = STRENGTH[n]
+        elif n == "DECAF":
+            decaf = True
+        elif n in SYRUP:
+            syrups.append(SYRUP[n])
+        elif n in TEMP:
+            temp = TEMP[n]
+        elif n in EXTRA_HOT:
+            extra_hot = True
+        elif n == "FULL CREAM":
+            if "DASH" in norm(m.get("list_name")):
+                milks.append("FC")      # a dash of milk must show, even full cream
+        elif n in MILK:
+            milks.append(MILK[n])
+        elif m.get("is_milk"):
+            milks.append(n)
+        elif SWEET_RE.match(n):
+            qty, kind = SWEET_RE.match(n).groups()
+            qty = "½" if qty == "1/2" else qty
+            sweets.append(qty + ("" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "hon"))
         else:
-            draw.text((x, baseline_y), txt, fill=0, font=use_font, anchor="ls")
-        x += seg_w
-        if idx < len(line) - 1:
-            x += SEGMENT_GAP_DOTS
-    return line_h
+            extras.append(EXTRAS.get(n, n))
+
+    segs = []
+    if fill:
+        segs.append({"text": fill})
+    if strength:
+        segs.append({"text": strength})
+    for mk in milks:
+        segs.append({"text": mk, "milk": True})
+    for s in syrups:
+        segs.append({"text": s})
+    if decaf:
+        segs.append({"text": "D", "underline": True})
+    if code:
+        segs.append({"text": code})
+    if extra_hot:
+        segs.append({"text": "!"})
+    for s in sweets:
+        segs.append({"text": s, "sub": True})
+    note = norm(item.get("note"))
+    if note:
+        extras.append(note[:30])
+    return segs, temp, extras
 
 
-def render_label(name: str, base_item_text: str, modifiers: list[dict]) -> bytes:
-    scratch = Image.new("L", (PRINT_WIDTH, 1000), 255)
-    d = ImageDraw.Draw(scratch)
+# ---------------------------------------------------------------- rendering
+def _f(path, size):
+    return ImageFont.truetype(path, max(6, int(size)))
 
-    segments = [{"text": base_item_text, "milk": False}] + modifiers
 
-    # Lines 1 + 2: biggest shared font. Line 2 is never reduced simply to
-    # avoid overflow; extra modifier blocks are sent to line 3.
-    name_font, code_font, milk_font, _ = choose_primary_fonts(d, name, segments, PRINT_WIDTH)
-    line2, overflow = split_primary_and_overflow(d, segments, code_font, milk_font, PRINT_WIDTH)
+def _seg_box(draw, seg, size):
+    """font, width, top, bottom (relative to baseline), pad."""
+    if seg.get("text") == "Ⓩ":
+        f = _f(BODY_FONT, size)
+        l, t, r, b = draw.textbbox((0, 0), "Z", font=f, anchor="ls")
+        cap = b - t
+        rad = cap * 0.62
+        pad = max(2, size // 18)
+        w = int(2 * rad) + 2 * pad + 2
+        return f, w, int(-(cap / 2) - rad), int(-(cap / 2) + rad), pad
+    f = _f(BODY_FONT, size * SUB_SCALE if seg.get("sub") else size)
+    l, t, r, b = draw.textbbox((0, 0), seg["text"], font=f, anchor="ls")
+    pad = max(2, size // 18) if seg.get("milk") else 0
+    return f, (r - l) + 2 * pad, t, b, pad
 
-    # Line 3: independent maximum font, only when required.
-    overflow_font = overflow_milk_font = None
-    if overflow:
-        overflow_font, overflow_milk_font, _ = choose_overflow_fonts(d, overflow, PRINT_WIDTH)
 
-    _, name_h = metrics(d, name, name_font)
-    line2_h = line_font_metrics(line2, code_font, milk_font)[2] if line2 else 0
-    line3_h = line_font_metrics(overflow, overflow_font, overflow_milk_font)[2] if overflow else 0
+def _seg_images(segs, size):
+    scratch = ImageDraw.Draw(Image.new("L", (10, 10), 255))
+    asc = desc = 0
+    boxes = []
+    for s in segs:
+        f, w, t, b, pad = _seg_box(scratch, s, size)
+        drop = int(size * SUB_DROP) if s.get("sub") else 0
+        asc = max(asc, -t + pad)
+        desc = max(desc, b + pad + drop)
+        boxes.append((s, f, w, t, b, pad, drop))
+    h = asc + desc + 1
+    out = []
+    for s, f, w, t, b, pad, drop in boxes:
+        im = Image.new("L", (max(1, w), h), 255)
+        d = ImageDraw.Draw(im)
+        if s.get("text") == "Ⓩ":
+            d.rectangle([0, asc + t - pad, w - 1, asc + b + pad], fill=0)
+            cy = asc + (t + b) / 2
+            rad = (b - t) / 2
+            cx = w / 2
+            lw = max(2, size // 12)
+            d.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=255, width=lw)
+            zf = _f(BODY_FONT, size * 0.62)
+            d.text((cx, cy), "Z", font=zf, fill=255, anchor="mm")
+        elif s.get("milk"):
+            d.rectangle([0, asc + t - pad, w - 1, asc + b + pad], fill=0)
+            d.text((pad, asc), s["text"], font=f, fill=255, anchor="ls")
+        else:
+            d.text((0, asc + drop), s["text"], font=f, fill=0, anchor="ls")
+            if s.get("underline"):
+                th = max(2, size // 14)
+                uy = asc + drop + max(2, size // 12)
+                d.rectangle([0, uy, w - 1, uy + th - 1], fill=0)
+        out.append(im)
+    return out, h
 
-    content_h = name_h + LINE_GAP_DOTS + line2_h
-    if overflow:
-        content_h += line3_h
 
-    final_h = max(MIN_HEIGHT, content_h)
-    img = Image.new("L", (PRINT_WIDTH, final_h), 255)
-    draw = ImageDraw.Draw(img)
+def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] = None,
+                 extras: Optional[list[str]] = None) -> bytes:
+    img = Image.new("L", (PRINT_WIDTH, LABEL_HEIGHT), 255)
+    d = ImageDraw.Draw(img)
+    # the name line always keeps its space, so every label has the same layout
+    rl, rt, rr, rb = d.textbbox((0, 0), "JAMIE", font=_f(NAME_FONT, NAME_MAX), anchor="ls")
+    y = TOP_MARGIN - rt + rb
+    if name:
+        size = NAME_MAX
+        while size > NAME_MIN and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > PRINT_WIDTH:
+            size -= 1
+        nf = _f(NAME_FONT, size)
+        nl, nt, nr, nb = d.textbbox((0, 0), name, font=nf, anchor="ls")
+        d.text(((PRINT_WIDTH - (nr - nl)) // 2 - nl, TOP_MARGIN - nt), name, font=nf, fill=0, anchor="ls")
+        y = TOP_MARGIN - nt + nb
+    if message:
+        mf = _f(MSG_FONT, MSG_SIZE)
+        while d.textbbox((0, 0), message, font=mf, anchor="ls")[2] > PRINT_WIDTH and mf.size > 12:
+            mf = _f(MSG_FONT, mf.size - 1)
+        ml, mt, mr, mb = d.textbbox((0, 0), message, font=mf, anchor="ls")
+        gap = MSG_GAP
+        d.text(((PRINT_WIDTH - (mr - ml)) // 2 - ml, y + gap - mt), message, font=mf, fill=0, anchor="ls")
+        y = y + gap - mt + mb
 
-    draw.text((0, 0), name, fill=0, font=name_font, anchor="lt")
-    y = name_h + LINE_GAP_DOTS
+    tf = _f(BODY_FONT, TEMP_SIZE)
+    tl, tt, tr, tb = d.textbbox((0, 0), "WARM", font=tf, anchor="ls")
+    temp_h = LINE_GAP + (tb - tt)
+    top = y + BODY_GAP
+    line_h = max(20, LABEL_HEIGHT - top - temp_h - 2)
 
-    if line2:
-        y += draw_code_line(draw, line2, y, code_font, milk_font)
+    if segs:
+        ims, h0 = _seg_images(segs, BODY_BASE)
+        sy = line_h / h0
+        natural = sum(im.width for im in ims)
+        room = PRINT_WIDTH - SEG_GAP * (len(ims) - 1)
+        sx = min(sy / MIN_STRETCH, room / natural)
+        x = 0
+        for im in ims:
+            w = max(1, int(round(im.width * sx)))
+            img.paste(im.resize((w, line_h), Image.LANCZOS), (x, top))
+            x += w + SEG_GAP
+    bottom = top + line_h
 
-    if overflow:
-        draw_code_line(draw, overflow, y, overflow_font, overflow_milk_font)
+    temp_w = 0
+    if temp:
+        tl, tt, tr, tb = d.textbbox((0, 0), temp, font=tf, anchor="ls")
+        temp_w = tr - tl
+        d.text((PRINT_WIDTH - temp_w - tl, bottom + LINE_GAP - tt), temp, font=tf, fill=0, anchor="ls")
+    if extras:
+        text = " ".join(extras)
+        room = PRINT_WIDTH - (temp_w + 10 if temp_w else 0)
+        ef = _f(BODY_FONT, TEMP_SIZE)
+        while ef.size > 10 and d.textbbox((0, 0), text, font=ef, anchor="ls")[2] > room:
+            ef = _f(BODY_FONT, ef.size - 1)
+        el, et, er, eb = d.textbbox((0, 0), text, font=ef, anchor="ls")
+        d.text((-el, bottom + LINE_GAP - tt), text, font=ef, fill=0, anchor="ls")
 
-    out = io.BytesIO()
-    img.save(out, format="PNG", optimize=True)
-    return out.getvalue()
+    buf = io.BytesIO()
+    img.convert("1", dither=Image.NONE).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- orders -> jobs
+async def labels_for_order(order: dict) -> list[dict]:
+    """Every label of an order, without queueing: [{line_uid, qty, png, why}]."""
+    if LOCATION_ID and order.get("location_id") != LOCATION_ID:
+        return []
+    name = await customer_name(order)
+    out = []
+    for item in order.get("line_items") or []:
+        line_uid = item.get("uid") or str(uuid.uuid4())
+        qty = max(1, int(float(item.get("quantity", "1") or 1)))
+        cat_id = item.get("catalog_object_id")
+        custom = item.get("item_type") == "CUSTOM_AMOUNT" or not cat_id
+
+        if custom:
+            note = norm(item.get("note")) or (norm(item.get("name")) if norm(item.get("name")) not in ("", "CUSTOM AMOUNT") else "")
+            if not note:
+                continue                      # custom amount with nothing written: no label
+            segs, temp, extras = [{"text": note[:24]}], None, []
+        else:
+            if LABEL_CATEGORIES:
+                try:
+                    cats = await item_categories(cat_id)
+                    if not (cats & LABEL_CATEGORIES):
+                        continue              # food, fridge drinks, etc.
+                except Exception:
+                    pass                      # catalog lookup failed: print rather than lose a drink
+            mods = []
+            for m in item.get("modifiers") or []:
+                list_name, is_milk = "", False
+                if m.get("catalog_object_id"):
+                    try:
+                        mlid, list_name = await modifier_list(m["catalog_object_id"])
+                        is_milk = mlid in MILK_MODIFIER_LIST_IDS
+                    except Exception:
+                        pass
+                mods.append({"name": m.get("name") or "", "list_name": list_name, "is_milk": is_milk})
+            segs, temp, extras = build_label(item, mods)
+        out.append({"line_uid": line_uid, "qty": qty, "name": name, "segs": segs, "temp": temp, "extras": extras})
+    return out
 
 
 async def make_jobs_from_order(order: dict):
-    if LOCATION_ID and order.get("location_id") != LOCATION_ID:
-        return
-
-    name = customer_name(order)
-
-    for item in order.get("line_items") or []:
-        line_uid = item.get("uid") or str(uuid.uuid4())
-        qty = int(float(item.get("quantity", "1")))
-        base = (item.get("name") or "").strip()
-
-        mods = []
-        for m in item.get("modifiers") or []:
-            text = (m.get("name") or "").strip()
-            if not text:
-                continue
-            is_milk = False
-            modifier_id = m.get("catalog_object_id")
-            if MILK_MODIFIER_LIST_IDS and modifier_id:
-                mlid = await modifier_list_id(modifier_id)
-                is_milk = (mlid in MILK_MODIFIER_LIST_IDS)
-            mods.append({"text": text, "milk": is_milk})
-
-        png = render_label(name, base, mods)
-
-        for unit_index in range(1, qty + 1):
-            job_id = str(uuid.uuid4())
+    for lab in await labels_for_order(order):
+        for unit in range(1, lab["qty"] + 1):
+            png = render_label(lab["name"], random.choice(MESSAGES), lab["segs"], lab["temp"], lab["extras"])
             with db() as conn:
                 conn.execute(
-                    """INSERT OR IGNORE INTO print_jobs
-                    (id, order_id, line_uid, unit_index, png, state)
-                    VALUES (?,?,?,?,?,'READY')""",
-                    (job_id, order.get("id", ""), line_uid, unit_index, png)
-                )
+                    "INSERT OR IGNORE INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
+                    (str(uuid.uuid4()), order.get("id", ""), lab["line_uid"], unit, png))
+
+
+def payment_age_minutes(payment: dict) -> float:
+    ts = payment.get("created_at")
+    if not ts:
+        return 0.0
+    try:
+        t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - t).total_seconds() / 60
+    except ValueError:
+        return 0.0
 
 
 @app.post("/square/webhook")
 async def square_webhook(request: Request):
     raw = await request.body()
-    signature = request.headers.get("x-square-hmacsha256-signature", "")
-
-    if not verify_square_signature(raw, signature):
+    if not verify_square_signature(raw, request.headers.get("x-square-hmacsha256-signature", "")):
         raise HTTPException(status_code=403, detail="Invalid Square signature")
-
     payload = json.loads(raw)
     event_id = payload.get("event_id")
     if not event_id:
         return {"ok": True}
-
     if event_seen(event_id):
         return {"ok": True, "duplicate": True}
 
     typ = payload.get("type")
     payment = (((payload.get("data") or {}).get("object") or {}).get("payment") or {})
-
     if typ in ("payment.created", "payment.updated") and payment.get("status") == "COMPLETED":
         if LOCATION_ID and payment.get("location_id") != LOCATION_ID:
             mark_event(event_id)
             return {"ok": True, "ignored_location": True}
-
+        if payment_age_minutes(payment) > MAX_PAYMENT_AGE_MIN:
+            mark_event(event_id)
+            return {"ok": True, "ignored_old": True}
         order_id = payment.get("order_id")
         if order_id:
-            order_data = await square_get(f"/v2/orders/{order_id}")
-            order = order_data.get("order") or {}
+            order = (await square_get(f"/v2/orders/{order_id}")).get("order") or {}
             await make_jobs_from_order(order)
-
     mark_event(event_id)
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- CloudPRNT
 def printer_allowed(request: Request):
     if not STAR_PRINTER_MAC:
         return True
-    mac = (
-        request.headers.get("x-star-mac")
-        or request.query_params.get("mac")
-        or ""
-    ).lower().replace("-", ":")
+    mac = (request.headers.get("x-star-mac") or request.query_params.get("mac") or "").lower().replace("-", ":")
     return mac == STAR_PRINTER_MAC
 
 
-def next_job():
-    with db() as conn:
-        return conn.execute(
-            "SELECT id FROM print_jobs WHERE state='READY' ORDER BY created_at ASC LIMIT 1"
-        ).fetchone()
+def _token(request: Request):
+    return (request.headers.get("x-star-token") or request.query_params.get("token")
+            or request.query_params.get("jobToken"))
 
 
 @app.post("/cloudprnt")
 async def cloudprnt_poll(request: Request):
     if not printer_allowed(request):
         raise HTTPException(status_code=401, detail="Unknown printer")
-
-    job = next_job()
+    with db() as conn:
+        job = conn.execute("SELECT id FROM print_jobs WHERE state='READY' ORDER BY created_at ASC LIMIT 1").fetchone()
     if not job:
         return {"jobReady": False}
-
-    return {
-        "jobReady": True,
-        "mediaTypes": ["image/png"],
-        "jobToken": job["id"],
-        "deleteMethod": "DELETE"
-    }
+    return {"jobReady": True, "mediaTypes": ["image/png"], "jobToken": job["id"], "deleteMethod": "DELETE"}
 
 
 @app.get("/cloudprnt")
 async def cloudprnt_get(request: Request):
     if not printer_allowed(request):
         raise HTTPException(status_code=401, detail="Unknown printer")
-
-    token = (
-        request.headers.get("x-star-token")
-        or request.query_params.get("token")
-        or request.query_params.get("jobToken")
-    )
+    token = _token(request)
     if not token:
         raise HTTPException(status_code=404, detail="No job token")
-
     with db() as conn:
-        row = conn.execute(
-            "SELECT png FROM print_jobs WHERE id=? AND state IN ('READY','SENT')",
-            (token,)
-        ).fetchone()
+        row = conn.execute("SELECT png FROM print_jobs WHERE id=? AND state IN ('READY','SENT')", (token,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
-
         conn.execute("UPDATE print_jobs SET state='SENT' WHERE id=?", (token,))
-        return Response(content=row["png"], media_type="image/png")
+    return Response(content=row["png"], media_type="image/png")
 
 
 @app.delete("/cloudprnt")
 async def cloudprnt_delete(request: Request):
     if not printer_allowed(request):
         raise HTTPException(status_code=401, detail="Unknown printer")
-
-    token = (
-        request.headers.get("x-star-token")
-        or request.query_params.get("token")
-        or request.query_params.get("jobToken")
-    )
-
+    token = _token(request)
     if token:
         with db() as conn:
-            conn.execute(
-                "UPDATE print_jobs SET state='PRINTED', printed_at=CURRENT_TIMESTAMP WHERE id=?",
-                (token,)
-            )
+            conn.execute("UPDATE print_jobs SET state='PRINTED', printed_at=CURRENT_TIMESTAMP WHERE id=?", (token,))
     return Response(status_code=200)
 
 
+# ---------------------------------------------------------------- status and tools
 @app.get("/health")
 def health():
     with db() as conn:
-        ready = conn.execute(
-            "SELECT COUNT(*) c FROM print_jobs WHERE state='READY'"
-        ).fetchone()["c"]
+        ready = conn.execute("SELECT COUNT(*) c FROM print_jobs WHERE state='READY'").fetchone()["c"]
+    return {"ok": True, "ready_jobs": ready, "width_dots": PRINT_WIDTH, "label_height_dots": LABEL_HEIGHT,
+            "version": VERSION}
 
-    return {
-        "ok": True,
-        "ready_jobs": ready,
-        "width_dots": PRINT_WIDTH,
-        "min_height_dots": MIN_HEIGHT,
-        "version": "0.6.0"
-    }
+
+SAMPLE = [{"text": "¾"}, {"text": "ST"}, {"text": "SOY", "milk": True}, {"text": "C"},
+          {"text": "D", "underline": True}, {"text": "C"}, {"text": "3", "sub": True}]
 
 
 @app.get("/preview")
-def preview(
-    name: str = "JAMIE",
-    code: str = "LCAC2eq",
-    milk_start: int = 2,
-    milk_len: int = 1
-):
-    before = code[:milk_start]
-    milk = code[milk_start:milk_start + milk_len]
-    after = code[milk_start + milk_len:]
+def preview(name: str = "JAMIE", msg: str = "Have a great day!", temp: str = "WARM"):
+    return Response(content=render_label(name.upper(), msg, SAMPLE, temp or None), media_type="image/png")
 
-    png = render_label(
-        name=name,
-        base_item_text=before,
-        modifiers=[
-            {"text": milk, "milk": True},
-            {"text": after, "milk": False},
-        ],
-    )
-    return Response(content=png, media_type="image/png")
+
+def _admin(key: str):
+    if not ADMIN_KEY or not hmac.compare_digest(key or "", ADMIN_KEY):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+def _page(title: str, body: str) -> HTMLResponse:
+    return HTMLResponse(f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title><style>body{{font-family:-apple-system,Segoe UI,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;color:#222}}
+h1{{font-size:22px}} img{{border:1px solid #bbb;border-radius:6px;image-rendering:pixelated;width:320px;margin:6px 0}}
+.o{{margin:18px 0;padding-top:10px;border-top:1px solid #ddd}}</style></head><body>{body}</body></html>""")
+
+
+@app.get("/admin/clear")
+def admin_clear(key: str = ""):
+    """Empty the print queue (marks waiting labels as printed)."""
+    _admin(key)
+    with db() as conn:
+        n = conn.execute("UPDATE print_jobs SET state='PRINTED', printed_at=CURRENT_TIMESTAMP "
+                         "WHERE state IN ('READY','SENT')").rowcount
+    return _page("Queue cleared", f"<h1>Queue cleared</h1><p>{n} label(s) removed. New sales will print as usual.</p>")
+
+
+@app.get("/admin/test")
+def admin_test(key: str = ""):
+    """Queue one sample label."""
+    _admin(key)
+    png = render_label("TEST", random.choice(MESSAGES), SAMPLE, "WARM", ["HERE"])
+    with db() as conn:
+        conn.execute("INSERT INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
+                     (str(uuid.uuid4()), f"test-{uuid.uuid4()}", "test", 1, png))
+    return _page("Test label", "<h1>Test label queued</h1><p>It should print within a few seconds.</p>")
+
+
+@app.get("/admin/recent")
+async def admin_recent(key: str = "", n: int = 8):
+    """Show the labels the last orders would produce. Prints nothing."""
+    _admin(key)
+    body = {"location_ids": [LOCATION_ID], "limit": max(1, min(n, 20)),
+            "query": {"filter": {"state_filter": {"states": ["COMPLETED"]}},
+                      "sort": {"sort_field": "CLOSED_AT", "sort_order": "DESC"}}}
+    orders = (await square_post("/v2/orders/search", body)).get("orders") or []
+    html = [f"<h1>Last {len(orders)} orders</h1><p>Preview only, nothing is printed.</p>"]
+    for o in orders:
+        items = ", ".join(f"{li.get('quantity')} × {li.get('name') or li.get('item_type')} "
+                          f"{li.get('variation_name') or ''} [{'; '.join(m.get('name', '') for m in li.get('modifiers') or [])}]"
+                          for li in o.get("line_items") or [])
+        labs = await labels_for_order(o)
+        imgs = "".join(
+            f'<img src="data:image/png;base64,{base64.b64encode(render_label(l["name"], "Have a great day!", l["segs"], l["temp"], l["extras"])).decode()}">'
+            for l in labs) or "<p><i>no label</i></p>"
+        html.append(f'<div class="o"><b>{(o.get("closed_at") or "")[:16]}</b><br><small>{items}</small><br>{imgs}</div>')
+    return _page("Recent orders", "".join(html))

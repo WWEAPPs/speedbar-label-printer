@@ -101,3 +101,31 @@ We will calibrate these values on the real printer:
 - `MIN_CODE_FONT_PX`
 
 Do not tune them by guessing. Print a calibration sample first.
+
+## Version 0.7.0 (Dec 2026): new label format
+
+Label (40 mm roll, printer "Printable Area" = 32 mm, "Top Margin" = 5 mm, which is the minimum):
+
+1. Customer name (ticket name, pickup recipient, or the Square customer's first name). Blank if none.
+2. Short rotating message (`MESSAGES` in `app.py`).
+3. Drink instructions on one line with a fixed height; long orders get narrower letters, not smaller ones.
+   Order: `½`/`¾` full, `ST`/`W`, milk in a black box (Full Cream is not printed, except as `FC` when it is a dash of milk),
+   syrup (`C` caramel, `V` vanilla, `H` hazelnut), `D` underlined for decaf, drink
+   (`C` cappuccino, `F` flat white, `L` latte, `SB` espresso, `PL` piccolo, `LB` long black, `CHAI`, `MATCHA`, `MOCHA`, `MASALA`;
+   any other drink prints its Square name), `!` extra hot, sugar (number) or Equal (`2eq`) smaller and lowered.
+   Lactose free prints a circled Z.
+4. Extras and item notes on the left (toppings, `HERE`, `BYO`), `WARM` or `ICED` on the right.
+
+Rules:
+- Only items in `LABEL_CATEGORIES` get a label (default: SB Hot Coffee, SB Hot Drinks, SB Hot Tea, SB Iced Drinks,
+  SB Milkshakes, SB Smoothies, SB Special Drinks). Food and fridge drinks do not.
+- A custom amount prints its note; with no note it prints nothing.
+- Payments older than `MAX_PAYMENT_AGE_MIN` (default 10) are ignored, so old orders never print after a restart.
+
+Tools (need the `ADMIN_KEY` environment variable):
+- `/admin/clear?key=...` empties the print queue.
+- `/admin/test?key=...` prints one sample label.
+- `/admin/recent?key=...&n=8` shows the labels of the last orders without printing them.
+- `/preview` shows a sample label (no key needed).
+
+Fonts (DejaVu, free licence) are included in the repository so the server does not depend on system fonts.
