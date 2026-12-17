@@ -114,8 +114,9 @@ Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 2
    `½`/`¾` full, `ST`/`W`, milk in a black box (`SOY`, `S` skim, `O` oat, `A` almond, `Z` lactose free;
    Full Cream is not printed, except `FC` for a dash of milk), syrup (`C` caramel, `V` vanilla, `HZ` hazelnut),
    `D` underlined for decaf, drink (`C` cappuccino, `F` flat white, `L` latte, `SB` espresso, `ST SB` double espresso,
-   `PL` piccolo, `LB` long black, `CHAI`, `HC` hot chocolate, `MATCHA`, `MOCHA`, `MASALA`; others print their Square name),
-   `!` extra hot, then sugar (number) or Equal (`2eq`) small and lowered, the size of WARM.
+   `PL` piccolo, `MAC` macchiato, `LB` long black, `CHAI`, `HC` hot chocolate, `MATCHA`, `MOCHA`, `MASALA`;
+   teas `EBT`, `GT`, `PPT`, `CHAMOT`, `EGT`, `LGT`; others print their Square name),
+   `!` extra hot, then sugar (number), Equal (`2eq`) or honey (`1H`) small and lowered, the size of WARM.
 4. Extras and item notes on the left (`HERE`, `BYO`...), `WARM` or `ICED` on the right; 1 mm of paper below.
 
 Rules:

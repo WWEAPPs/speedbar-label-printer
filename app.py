@@ -31,7 +31,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -278,6 +278,8 @@ SWEET_RE = re.compile(r"^(1/2|\d+)\s*(SUGARS?|EQUALS?|HONEY)$")
 SIZE_WORDS = {"REG", "REGULAR", "LARGE", "LRG", "SMALL", "SML", "SM", "LG"}
 # order matters: first match wins
 DRINKS = [
+    ("ENGLISH BREAKFAST", "EBT"), ("GREEN TEA", "GT"), ("PEPPERMINT", "PPT"), ("CHAMOMILE", "CHAMOT"),
+    ("EARL GREY", "EGT"), ("LEMONGRASS", "LGT"), ("MACCHIATO", "MAC"),
     ("HOT CHOCOLATE", "HC"), ("CHAI", "CHAI"), ("MATCHA", "MATCHA"), ("MASALA", "MASALA"), ("MOCHA", "MOCHA"),
     ("FLAT WHITE", "F"), ("FW", "F"), ("CAPPUCCINO", "C"), ("CAPUCCINO", "C"), ("CAP", "C"),
     ("LATTE", "L"), ("PICCOLO", "PL"), ("LONG BLACK", "LB"), ("LB", "LB"),
@@ -341,7 +343,7 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
         elif SWEET_RE.match(n):
             qty, kind = SWEET_RE.match(n).groups()
             qty = "½" if qty == "1/2" else qty
-            sweets.append(qty + ("" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "hon"))
+            sweets.append(qty + ("" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "H"))
         else:
             extras.append(EXTRAS.get(n, n))
 
