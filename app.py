@@ -31,7 +31,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -257,8 +257,9 @@ def norm(s: str) -> str:
 
 
 FILL = {"3/4 FULL": "¾", "1/2 FULL": "½"}
-STRENGTH = {"STRONG": "ST", "WEAK": "W"}
-SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "H"}
+STRENGTH = {"STRONG": "ST", "WEAK": "W", "ST": "ST", "W": "W"}   # "SB Temporal" uses ST / W
+SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "H", "C": "C", "V": "V", "HZ": "H"}
+DECAF = {"DECAF", "D"}
 MILK = {"SKIM": "S", "ALMOND": "ALM", "OAT": "OAT", "SOY": "SOY", "LACTOSE FREE": "Ⓩ",
         "LEMON": "LEMON", "WATER": "WATER"}
 TEMP = {"WARM": "WARM", "ICED / CUP": "ICED", "ICED": "ICED"}
@@ -271,7 +272,7 @@ DRINKS = [
     ("CHAI", "CHAI"), ("MATCHA", "MATCHA"), ("MASALA", "MASALA"), ("MOCHA", "MOCHA"),
     ("FLAT WHITE", "F"), ("FW", "F"), ("CAPPUCCINO", "C"), ("CAPUCCINO", "C"), ("CAP", "C"),
     ("LATTE", "L"), ("PICCOLO", "PL"), ("LONG BLACK", "LB"), ("LB", "LB"),
-    ("ESPRESSO", "SB"), ("SHORT BLACK", "SB"),
+    ("DOUBLE ESPRESSO", "DBL SB"), ("ESPRESSO", "SB"), ("SHORT BLACK", "SB"),
 ]
 
 
@@ -308,7 +309,7 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
             fill = FILL[n]
         elif n in STRENGTH:
             strength = STRENGTH[n]
-        elif n == "DECAF":
+        elif n in DECAF:
             decaf = True
         elif n in SYRUP:
             syrups.append(SYRUP[n])
