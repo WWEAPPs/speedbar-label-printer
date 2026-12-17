@@ -31,7 +31,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.7.4"
+VERSION = "0.8.0"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -60,11 +60,15 @@ TOP_MARGIN = 16        # 2 mm (the printer adds its own 5 mm)
 NAME_MAX = 38
 NAME_MIN = 22
 MSG_SIZE = 20
-MSG_GAP = 13
+MSG_GAP = 9             # name -> message (a little tighter)
 BODY_GAP = 16
 LINE_GAP = 10
 TEMP_SIZE = 22
 COUNT_SIZE = 20       # "1/3" top left, about 2 mm tall
+TOP_SIZE = 20         # toppings after the message (NOFRO, CIN...)
+EDGE = 3              # tiny margin for "1/3" (left) and toppings (right)
+BOTTOM_MARGIN = 8     # a little paper under the last line (1 mm)
+SUGAR_DROP = 8        # sugar / Equal sit this much below the line, like a subscript
 BODY_BASE = 40         # instruction line is drawn at this size, then fitted
 SEG_GAP = 7            # fixed space between items on the instruction line (~0.9 mm)
 MIN_STRETCH = 1.30     # letters always at least 30% taller than normal
@@ -259,9 +263,13 @@ def norm(s: str) -> str:
 
 FILL = {"3/4 FULL": "¾", "1/2 FULL": "½"}
 STRENGTH = {"STRONG": "ST", "WEAK": "W", "ST": "ST", "W": "W"}   # "SB Temporal" uses ST / W
-SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "H", "C": "C", "V": "V", "HZ": "H"}
+SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "HZ", "C": "C", "V": "V", "HZ": "HZ"}
+# toppings / froth: small, raised, just left of the drink
+TOPPINGS = {"NO CHOCO ON TOP": "NOC", "EXTRA CHOCO ON TOP": "XCHOC", "CHOCO ON TOP": "CHOC",
+            "CINNAMON ON TOP": "CIN", "NO FROTH": "NOFRO", "EXTRA FROTH": "XFRO"}
+SUP_SCALE = 0.45       # toppings: about the size of WARM
 DECAF = {"DECAF", "D"}
-MILK = {"SKIM": "S", "ALMOND": "A", "OAT": "OAT", "SOY": "SOY", "LACTOSE FREE": "Ⓩ",
+MILK = {"SKIM": "S", "ALMOND": "A", "OAT": "O", "SOY": "SOY", "LACTOSE FREE": "Z",
         "LEMON": "LEMON", "WATER": "WATER"}
 TEMP = {"WARM": "WARM", "ICED / CUP": "ICED", "ICED": "ICED"}
 EXTRA_HOT = {"! EXTRA HOT", "EXTRA HOT", "!"}
@@ -270,7 +278,7 @@ SWEET_RE = re.compile(r"^(1/2|\d+)\s*(SUGARS?|EQUALS?|HONEY)$")
 SIZE_WORDS = {"REG", "REGULAR", "LARGE", "LRG", "SMALL", "SML", "SM", "LG"}
 # order matters: first match wins
 DRINKS = [
-    ("CHAI", "CHAI"), ("MATCHA", "MATCHA"), ("MASALA", "MASALA"), ("MOCHA", "MOCHA"),
+    ("HOT CHOCOLATE", "HC"), ("CHAI", "CHAI"), ("MATCHA", "MATCHA"), ("MASALA", "MASALA"), ("MOCHA", "MOCHA"),
     ("FLAT WHITE", "F"), ("FW", "F"), ("CAPPUCCINO", "C"), ("CAPUCCINO", "C"), ("CAP", "C"),
     ("LATTE", "L"), ("PICCOLO", "PL"), ("LONG BLACK", "LB"), ("LB", "LB"),
     ("ESPRESSO", "SB"), ("SHORT BLACK", "SB"),
@@ -297,7 +305,7 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
     """Segments for line 3, WARM/ICED, and extras for line 4.
     mods: [{"name": str, "list_name": str, "is_milk": bool}]"""
     fill, strength = None, None
-    milks, syrups, sweets, extras = [], [], [], []
+    milks, syrups, sweets, extras, tops = [], [], [], [], []
     decaf = extra_hot = False
     temp = None
 
@@ -317,6 +325,8 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
             decaf = True
         elif n in SYRUP:
             syrups.append(SYRUP[n])
+        elif n in TOPPINGS:
+            tops.append(TOPPINGS[n])
         elif n in TEMP:
             temp = TEMP[n]
         elif n in EXTRA_HOT:
@@ -358,7 +368,7 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
     note = norm(item.get("note"))
     if note:
         extras.append(note[:30])
-    return segs, temp, extras
+    return segs, temp, extras, tops
 
 
 # ---------------------------------------------------------------- rendering
@@ -376,9 +386,14 @@ def _seg_box(draw, seg, size):
         pad = max(2, size // 18)
         w = int(2 * rad) + 2 * pad + 2
         return f, w, int(-(cap / 2) - rad), int(-(cap / 2) + rad), pad
-    f = _f(BODY_FONT, size * SUB_SCALE if seg.get("sub") else size)
+    scale = SUB_SCALE if seg.get("sub") else SUP_SCALE if seg.get("sup") else 1
+    f = _f(BODY_FONT, size * scale)
     l, t, r, b = draw.textbbox((0, 0), seg["text"], font=f, anchor="ls")
     pad = max(2, size // 18) if seg.get("milk") else 0
+    if seg.get("sup"):
+        cap_top = draw.textbbox((0, 0), "C", font=_f(BODY_FONT, size), anchor="ls")[1]
+        lift = cap_top - t           # raise it so its top lines up with the capitals
+        return f, (r - l), t + lift, b + lift, 0
     return f, (r - l) + 2 * pad, t, b, pad
 
 
@@ -391,6 +406,8 @@ def _seg_images(segs, size):
         drop = int(size * SUB_DROP) if s.get("sub") else 0
         asc = max(asc, -t + pad)
         desc = max(desc, b + pad + drop)
+        if s.get("underline"):             # room for the decaf underline
+            desc = max(desc, max(2, size // 12) + max(2, size // 14) + 1)
         boxes.append((s, f, w, t, b, pad, drop))
     h = asc + desc + 1
     out = []
@@ -409,6 +426,9 @@ def _seg_images(segs, size):
         elif s.get("milk"):
             d.rectangle([0, asc + t - pad, w - 1, asc + b + pad], fill=0)
             d.text((pad, asc), s["text"], font=f, fill=255, anchor="ls")
+        elif s.get("sup"):
+            lift = t - d.textbbox((0, 0), s["text"], font=f, anchor="ls")[1]
+            d.text((0, asc + lift), s["text"], font=f, fill=0, anchor="ls")
         else:
             d.text((0, asc + drop), s["text"], font=f, fill=0, anchor="ls")
             if s.get("underline"):
@@ -416,57 +436,98 @@ def _seg_images(segs, size):
                 uy = asc + drop + max(2, size // 12)
                 d.rectangle([0, uy, w - 1, uy + th - 1], fill=0)
         out.append(im)
-    return out, h
+    return out, h, asc
 
 
 def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] = None,
-                 extras: Optional[list[str]] = None, count: Optional[str] = None) -> bytes:
-    """count: "2/3" when the order has several drinks; printed small, top left."""
+                 extras: Optional[list[str]] = None, count: Optional[str] = None,
+                 tops: Optional[list[str]] = None) -> bytes:
+    """Line 1: "2/3" small at the left edge, name centred.
+    Line 2: message, then toppings (NOFRO, CIN...); if both do not fit, toppings only."""
     img = Image.new("L", (PRINT_WIDTH, LABEL_HEIGHT), 255)
     d = ImageDraw.Draw(img)
-    name_room = PRINT_WIDTH
+    rl, rt, rr, rb = d.textbbox((0, 0), "JAMIE", font=_f(NAME_FONT, NAME_MAX), anchor="ls")
+    y = TOP_MARGIN - rt + rb               # the name line always keeps its space
+    side = 0
     if count:
         cf = _f(BODY_FONT, COUNT_SIZE)
         cl, ct, cr, cb = d.textbbox((0, 0), count, font=cf, anchor="ls")
-        d.text((-cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")
-        name_room = PRINT_WIDTH - 2 * ((cr - cl) + 6)   # the centred name never touches it
-    # the name line always keeps its space, so every label has the same layout
-    rl, rt, rr, rb = d.textbbox((0, 0), "JAMIE", font=_f(NAME_FONT, NAME_MAX), anchor="ls")
-    y = TOP_MARGIN - rt + rb
+        d.text((-cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")   # flush left
+        side = (cr - cl) + 6
     if name:
+        room = PRINT_WIDTH - 2 * side      # centred name never touches the count
         size = NAME_MAX
-        while size > NAME_MIN and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > name_room:
+        while size > 16 and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > room:
             size -= 1
         nf = _f(NAME_FONT, size)
         nl, nt, nr, nb = d.textbbox((0, 0), name, font=nf, anchor="ls")
         d.text(((PRINT_WIDTH - (nr - nl)) // 2 - nl, TOP_MARGIN - nt), name, font=nf, fill=0, anchor="ls")
-        y = TOP_MARGIN - nt + nb
+
+    # line 2: message + toppings
+    parts = []                             # (text, font)
+    tops_text = " ".join(tops or [])
+    tpf = _f(BODY_FONT, TOP_SIZE)
+    if tops_text:
+        while tpf.size > 12 and d.textbbox((0, 0), tops_text, font=tpf, anchor="ls")[2] > PRINT_WIDTH:
+            tpf = _f(BODY_FONT, tpf.size - 1)
     if message:
         mf = _f(MSG_FONT, MSG_SIZE)
-        while d.textbbox((0, 0), message, font=mf, anchor="ls")[2] > PRINT_WIDTH and mf.size > 12:
-            mf = _f(MSG_FONT, mf.size - 1)
-        ml, mt, mr, mb = d.textbbox((0, 0), message, font=mf, anchor="ls")
-        gap = MSG_GAP
-        d.text(((PRINT_WIDTH - (mr - ml)) // 2 - ml, y + gap - mt), message, font=mf, fill=0, anchor="ls")
-        y = y + gap - mt + mb
+        mw = d.textbbox((0, 0), message, font=mf, anchor="ls")[2]
+        tw = d.textbbox((0, 0), tops_text, font=tpf, anchor="ls")[2] + 8 + EDGE if tops_text else 0
+        if mw + tw <= PRINT_WIDTH:
+            parts.append((message, mf))
+        elif not tops_text:
+            while mf.size > 12 and d.textbbox((0, 0), message, font=mf, anchor="ls")[2] > PRINT_WIDTH:
+                mf = _f(MSG_FONT, mf.size - 1)
+            parts.append((message, mf))
+    if tops_text:
+        parts.append((tops_text, tpf))
+    if parts:
+        boxes = [d.textbbox((0, 0), t, font=f, anchor="ls") for t, f in parts]
+        top = min(b[1] for b in boxes)
+        bot = max(b[3] for b in boxes)
+        base = y + MSG_GAP - top
+        right_edge = PRINT_WIDTH
+        if tops_text:                      # toppings always flush right
+            t_, f_ = parts[-1]
+            b = boxes[-1]
+            right_edge = PRINT_WIDTH - EDGE - (b[2] - b[0])
+            d.text((right_edge - b[0], base), t_, font=f_, fill=0, anchor="ls")
+            right_edge -= 8
+        if parts[0][1] is not tpf:         # message centred in the space that is left
+            t_, f_ = parts[0]
+            b = boxes[0]
+            d.text(((right_edge - (b[2] - b[0])) // 2 - b[0], base), t_, font=f_, fill=0, anchor="ls")
+        y = base + bot
 
     tf = _f(BODY_FONT, TEMP_SIZE)
     tl, tt, tr, tb = d.textbbox((0, 0), "WARM", font=tf, anchor="ls")
     temp_h = LINE_GAP + (tb - tt)
     top = y + BODY_GAP
-    line_h = max(20, LABEL_HEIGHT - top - temp_h - 2)
+    line_h = max(20, LABEL_HEIGHT - BOTTOM_MARGIN - top - temp_h)
 
-    if segs:
-        ims, h0 = _seg_images(segs, BODY_BASE)
+    main = [s_ for s_ in segs if not s_.get("sub")]
+    sugar = " ".join(s_["text"] for s_ in segs if s_.get("sub"))   # sugar / Equal: small like WARM
+    sf = _f(BODY_FONT, TEMP_SIZE)
+    sb = d.textbbox((0, 0), sugar, font=sf, anchor="ls") if sugar else None
+    sugar_w = (sb[2] - sb[0]) + SEG_GAP if sugar else 0
+    if main:
+        ims, h0, asc0 = _seg_images(main, BODY_BASE)
         sy = line_h / h0
         natural = sum(im.width for im in ims)
-        room = PRINT_WIDTH - SEG_GAP * (len(ims) - 1)
+        room = PRINT_WIDTH - SEG_GAP * (len(ims) - 1) - sugar_w
         sx = min(sy / MIN_STRETCH, room / natural)
-        x = 0
-        for im in ims:
-            w = max(1, int(round(im.width * sx)))
+        widths = [max(1, int(round(im.width * sx))) for im in ims]
+        total = sum(widths) + SEG_GAP * (len(ims) - 1) + sugar_w
+        x = (PRINT_WIDTH - total) // 2                 # the whole line is centred
+        for im, w in zip(ims, widths):
             img.paste(im.resize((w, line_h), Image.LANCZOS), (x, top))
             x += w + SEG_GAP
+        if sugar:
+            baseline = top + int(round(asc0 * sy))
+            d.text((x - sb[0], baseline + SUGAR_DROP), sugar, font=sf, fill=0, anchor="ls")
+    elif sugar:
+        d.text(((PRINT_WIDTH - (sb[2] - sb[0])) // 2 - sb[0], top + line_h // 2), sugar, font=sf, fill=0, anchor="ls")
     bottom = top + line_h
 
     temp_w = 0
@@ -505,7 +566,7 @@ async def labels_for_order(order: dict) -> list[dict]:
             note = norm(item.get("note")) or (norm(item.get("name")) if norm(item.get("name")) not in ("", "CUSTOM AMOUNT") else "")
             if not note or drink_code(note)[0] not in KNOWN_HOT:
                 continue                      # custom amount: label only if its note names a hot drink
-            segs, temp, extras = [{"text": note[:24]}], None, []
+            segs, temp, extras, tops = [{"text": note[:24]}], None, [], []
         else:
             if LABEL_CATEGORIES:
                 try:
@@ -526,8 +587,9 @@ async def labels_for_order(order: dict) -> list[dict]:
                     except Exception:
                         pass
                 mods.append({"name": m.get("name") or "", "list_name": list_name, "is_milk": is_milk})
-            segs, temp, extras = build_label(item, mods)
-        out.append({"line_uid": line_uid, "qty": qty, "name": name, "segs": segs, "temp": temp, "extras": extras})
+            segs, temp, extras, tops = build_label(item, mods)
+        out.append({"line_uid": line_uid, "qty": qty, "name": name, "segs": segs, "temp": temp, "extras": extras,
+                    "tops": tops})
     return out
 
 
@@ -543,7 +605,8 @@ def label_units(labs: list[dict]):
 
 async def make_jobs_from_order(order: dict):
     for lab, unit, count in label_units(await labels_for_order(order)):
-        png = render_label(lab["name"], random.choice(MESSAGES), lab["segs"], lab["temp"], lab["extras"], count)
+        png = render_label(lab["name"], random.choice(MESSAGES), lab["segs"], lab["temp"], lab["extras"], count,
+                           lab.get("tops"))
         with db() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
@@ -707,7 +770,7 @@ async def admin_recent(key: str = "", n: int = 8):
                           for li in o.get("line_items") or [])
         labs = await labels_for_order(o)
         imgs = "".join(
-            f'<img src="data:image/png;base64,{base64.b64encode(render_label(l["name"], "Have a great day!", l["segs"], l["temp"], l["extras"], c)).decode()}">'
+            f'<img src="data:image/png;base64,{base64.b64encode(render_label(l["name"], "Have a great day!", l["segs"], l["temp"], l["extras"], c, l.get("tops"))).decode()}">'
             for l, _, c in label_units(labs)) or "<p><i>no label</i></p>"
         html.append(f'<div class="o"><b>{(o.get("created_at") or "")[:16]} {o.get("state", "")}</b><br><small>{items}</small><br>{imgs}</div>')
     return _page("Recent orders", "".join(html))
