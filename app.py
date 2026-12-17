@@ -31,7 +31,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.8.0"
+VERSION = "0.8.2"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -56,7 +56,7 @@ MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
 # ---------------------------------------------------------------- layout
 PRINT_WIDTH = int(os.getenv("PRINT_WIDTH_DOTS", "256"))      # 32 mm at 8 dots/mm
 LABEL_HEIGHT = int(os.getenv("MIN_LABEL_HEIGHT_DOTS", "195"))  # about 24 mm
-TOP_MARGIN = 16        # 2 mm (the printer adds its own 5 mm)
+TOP_MARGIN = 6         # under 1 mm (the printer already adds its own 5 mm)
 NAME_MAX = 38
 NAME_MIN = 22
 MSG_SIZE = 20
@@ -68,6 +68,7 @@ COUNT_SIZE = 20       # "1/3" top left, about 2 mm tall
 TOP_SIZE = 20         # toppings after the message (NOFRO, CIN...)
 EDGE = 3              # tiny margin for "1/3" (left) and toppings (right)
 BOTTOM_MARGIN = 8     # a little paper under the last line (1 mm)
+MAX_LINE_H = 58       # ceiling for the instruction line (about 7 mm), so short orders are not huge
 SUGAR_DROP = 8        # sugar / Equal sit this much below the line, like a subscript
 BODY_BASE = 40         # instruction line is drawn at this size, then fitted
 SEG_GAP = 7            # fixed space between items on the instruction line (~0.9 mm)
@@ -272,12 +273,18 @@ DECAF = {"DECAF", "D"}
 MILK = {"SKIM": "S", "ALMOND": "A", "OAT": "O", "SOY": "SOY", "LACTOSE FREE": "Z",
         "LEMON": "LEMON", "WATER": "WATER"}
 TEMP = {"WARM": "WARM", "ICED / CUP": "ICED", "ICED": "ICED"}
+# a dash of milk (list "SB Dash Milk/Water": teas, long black, espresso) prints small
+DASH = {"FULL CREAM": "M", "SKIM": "SM", "SOY": "SOY M", "OAT": "O M", "ALMOND": "A M",
+        "LACTOSE FREE": "Z M", "LEMON": "LEMON", "WATER": "WATER"}
+DASH_SIZE = 22          # same size as WARM
 EXTRA_HOT = {"! EXTRA HOT", "EXTRA HOT", "!"}
 EXTRAS = {"NO LID / BYO": "BYO", "HERE": "HERE"}
 SWEET_RE = re.compile(r"^(1/2|\d+)\s*(SUGARS?|EQUALS?|HONEY)$")
 SIZE_WORDS = {"REG", "REGULAR", "LARGE", "LRG", "SMALL", "SML", "SM", "LG"}
 # order matters: first match wins
 DRINKS = [
+    ("ENGLISH BREAKFAST", "EBT"), ("GREEN TEA", "GT"), ("PEPPERMINT", "PPT"), ("CHAMOMILE", "CHAMOT"),
+    ("EARL GREY", "EGT"), ("LEMONGRASS", "LGT"), ("MACCHIATO", "MAC"),
     ("HOT CHOCOLATE", "HC"), ("CHAI", "CHAI"), ("MATCHA", "MATCHA"), ("MASALA", "MASALA"), ("MOCHA", "MOCHA"),
     ("FLAT WHITE", "F"), ("FW", "F"), ("CAPPUCCINO", "C"), ("CAPUCCINO", "C"), ("CAP", "C"),
     ("LATTE", "L"), ("PICCOLO", "PL"), ("LONG BLACK", "LB"), ("LB", "LB"),
@@ -305,7 +312,7 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
     """Segments for line 3, WARM/ICED, and extras for line 4.
     mods: [{"name": str, "list_name": str, "is_milk": bool}]"""
     fill, strength = None, None
-    milks, syrups, sweets, extras, tops = [], [], [], [], []
+    milks, syrups, sweets, extras, tops, dashes = [], [], [], [], [], []
     decaf = extra_hot = False
     temp = None
 
@@ -331,9 +338,10 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
             temp = TEMP[n]
         elif n in EXTRA_HOT:
             extra_hot = True
+        elif "DASH" in norm(m.get("list_name")) and n in DASH:
+            dashes.append(DASH[n])        # a dash of milk always shows, even full cream ("M")
         elif n == "FULL CREAM":
-            if "DASH" in norm(m.get("list_name")):
-                milks.append("FC")      # a dash of milk must show, even full cream
+            pass
         elif n in MILK:
             milks.append(MILK[n])
         elif m.get("is_milk"):
@@ -341,7 +349,7 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
         elif SWEET_RE.match(n):
             qty, kind = SWEET_RE.match(n).groups()
             qty = "½" if qty == "1/2" else qty
-            sweets.append(qty + ("" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "hon"))
+            sweets.append(qty + ("" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "H"))
         else:
             extras.append(EXTRAS.get(n, n))
 
@@ -355,6 +363,8 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
         segs.append({"text": strength})
     for mk in milks:
         segs.append({"text": mk, "milk": True})
+    for dk in dashes:
+        segs.append({"text": dk, "milk": dk not in ("LEMON", "WATER"), "dash": True})
     for s in syrups:
         segs.append({"text": s})
     if decaf:
@@ -504,7 +514,9 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
     tl, tt, tr, tb = d.textbbox((0, 0), "WARM", font=tf, anchor="ls")
     temp_h = LINE_GAP + (tb - tt)
     top = y + BODY_GAP
-    line_h = max(20, LABEL_HEIGHT - BOTTOM_MARGIN - top - temp_h)
+    slot = max(20, LABEL_HEIGHT - BOTTOM_MARGIN - top - temp_h)
+    line_h = min(slot, MAX_LINE_H)                     # fixed height, with a ceiling
+    slot_top, top = top, top + (slot - line_h) // 2    # line centred in its space
 
     main = [s_ for s_ in segs if not s_.get("sub")]
     sugar = " ".join(s_["text"] for s_ in segs if s_.get("sub"))   # sugar / Equal: small like WARM
@@ -512,23 +524,36 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
     sb = d.textbbox((0, 0), sugar, font=sf, anchor="ls") if sugar else None
     sugar_w = (sb[2] - sb[0]) + SEG_GAP if sugar else 0
     if main:
-        ims, h0, asc0 = _seg_images(main, BODY_BASE)
-        sy = line_h / h0
-        natural = sum(im.width for im in ims)
-        room = PRINT_WIDTH - SEG_GAP * (len(ims) - 1) - sugar_w
-        sx = min(sy / MIN_STRETCH, room / natural)
-        widths = [max(1, int(round(im.width * sx))) for im in ims]
-        total = sum(widths) + SEG_GAP * (len(ims) - 1) + sugar_w
-        x = (PRINT_WIDTH - total) // 2                 # the whole line is centred
-        for im, w in zip(ims, widths):
-            img.paste(im.resize((w, line_h), Image.LANCZOS), (x, top))
-            x += w + SEG_GAP
-        if sugar:
+        stretch = [s_ for s_ in main if not s_.get("dash")]
+        small = {id(s_): _seg_images([s_], DASH_SIZE) for s_ in main if s_.get("dash")}
+        small_w = sum(v[0][0].width for v in small.values())
+        if stretch:
+            ims, h0, asc0 = _seg_images(stretch, BODY_BASE)
+            sy = line_h / h0
+            natural = sum(im.width for im in ims)
+            room = PRINT_WIDTH - SEG_GAP * (len(main) - 1) - sugar_w - small_w
+            sx = min(sy / MIN_STRETCH, room / natural)
+            widths = [max(1, int(round(im.width * sx))) for im in ims]
             baseline = top + int(round(asc0 * sy))
+        else:
+            ims, widths, baseline = [], [], top + int(line_h * 0.7)
+        total = sum(widths) + small_w + SEG_GAP * (len(main) - 1) + sugar_w
+        x = (PRINT_WIDTH - total) // 2                 # the whole line is centred
+        big = iter(zip(ims, widths))
+        for s_ in main:
+            if s_.get("dash"):                         # small, sitting on the same baseline
+                (sim,), _, sasc = small[id(s_)]
+                img.paste(sim, (x, baseline - sasc))
+                x += sim.width + SEG_GAP
+            else:
+                im, w = next(big)
+                img.paste(im.resize((w, line_h), Image.LANCZOS), (x, top))
+                x += w + SEG_GAP
+        if sugar:
             d.text((x - sb[0], baseline + SUGAR_DROP), sugar, font=sf, fill=0, anchor="ls")
     elif sugar:
         d.text(((PRINT_WIDTH - (sb[2] - sb[0])) // 2 - sb[0], top + line_h // 2), sugar, font=sf, fill=0, anchor="ls")
-    bottom = top + line_h
+    bottom = slot_top + slot          # WARM / ICED stay at the bottom of the label
 
     temp_w = 0
     if temp:
