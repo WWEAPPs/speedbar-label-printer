@@ -31,7 +31,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.7.1"
+VERSION = "0.7.3"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -64,6 +64,7 @@ MSG_GAP = 13
 BODY_GAP = 16
 LINE_GAP = 10
 TEMP_SIZE = 22
+COUNT_SIZE = 20       # "1/3" top left, about 2 mm tall
 BODY_BASE = 40         # instruction line is drawn at this size, then fitted
 SEG_GAP = 7            # fixed space between items on the instruction line (~0.9 mm)
 MIN_STRETCH = 1.30     # letters always at least 30% taller than normal
@@ -260,7 +261,7 @@ FILL = {"3/4 FULL": "¾", "1/2 FULL": "½"}
 STRENGTH = {"STRONG": "ST", "WEAK": "W", "ST": "ST", "W": "W"}   # "SB Temporal" uses ST / W
 SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "H", "C": "C", "V": "V", "HZ": "H"}
 DECAF = {"DECAF", "D"}
-MILK = {"SKIM": "S", "ALMOND": "ALM", "OAT": "OAT", "SOY": "SOY", "LACTOSE FREE": "Ⓩ",
+MILK = {"SKIM": "S", "ALMOND": "A", "OAT": "OAT", "SOY": "SOY", "LACTOSE FREE": "Ⓩ",
         "LEMON": "LEMON", "WATER": "WATER"}
 TEMP = {"WARM": "WARM", "ICED / CUP": "ICED", "ICED": "ICED"}
 EXTRA_HOT = {"! EXTRA HOT", "EXTRA HOT", "!"}
@@ -272,7 +273,7 @@ DRINKS = [
     ("CHAI", "CHAI"), ("MATCHA", "MATCHA"), ("MASALA", "MASALA"), ("MOCHA", "MOCHA"),
     ("FLAT WHITE", "F"), ("FW", "F"), ("CAPPUCCINO", "C"), ("CAPUCCINO", "C"), ("CAP", "C"),
     ("LATTE", "L"), ("PICCOLO", "PL"), ("LONG BLACK", "LB"), ("LB", "LB"),
-    ("DOUBLE ESPRESSO", "DBL SB"), ("ESPRESSO", "SB"), ("SHORT BLACK", "SB"),
+    ("ESPRESSO", "SB"), ("SHORT BLACK", "SB"),
 ]
 
 
@@ -330,6 +331,9 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
             sweets.append(qty + ("" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "hon"))
         else:
             extras.append(EXTRAS.get(n, n))
+
+    if "DOUBLE ESPRESSO" in norm(item.get("name")):
+        strength = strength or "ST"     # a double espresso is written ST SB
 
     segs = []
     if fill:
@@ -413,15 +417,22 @@ def _seg_images(segs, size):
 
 
 def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] = None,
-                 extras: Optional[list[str]] = None) -> bytes:
+                 extras: Optional[list[str]] = None, count: Optional[str] = None) -> bytes:
+    """count: "2/3" when the order has several drinks; printed small, top left."""
     img = Image.new("L", (PRINT_WIDTH, LABEL_HEIGHT), 255)
     d = ImageDraw.Draw(img)
+    name_room = PRINT_WIDTH
+    if count:
+        cf = _f(BODY_FONT, COUNT_SIZE)
+        cl, ct, cr, cb = d.textbbox((0, 0), count, font=cf, anchor="ls")
+        d.text((-cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")
+        name_room = PRINT_WIDTH - 2 * ((cr - cl) + 6)   # the centred name never touches it
     # the name line always keeps its space, so every label has the same layout
     rl, rt, rr, rb = d.textbbox((0, 0), "JAMIE", font=_f(NAME_FONT, NAME_MAX), anchor="ls")
     y = TOP_MARGIN - rt + rb
     if name:
         size = NAME_MAX
-        while size > NAME_MIN and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > PRINT_WIDTH:
+        while size > NAME_MIN and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > name_room:
             size -= 1
         nf = _f(NAME_FONT, size)
         nl, nt, nr, nb = d.textbbox((0, 0), name, font=nf, anchor="ls")
@@ -515,14 +526,23 @@ async def labels_for_order(order: dict) -> list[dict]:
     return out
 
 
-async def make_jobs_from_order(order: dict):
-    for lab in await labels_for_order(order):
+def label_units(labs: list[dict]):
+    """One entry per printed label, with "k/N" when the order (same bill) has more than one drink."""
+    total = sum(l["qty"] for l in labs)
+    k = 0
+    for lab in labs:
         for unit in range(1, lab["qty"] + 1):
-            png = render_label(lab["name"], random.choice(MESSAGES), lab["segs"], lab["temp"], lab["extras"])
-            with db() as conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
-                    (str(uuid.uuid4()), order.get("id", ""), lab["line_uid"], unit, png))
+            k += 1
+            yield lab, unit, (f"{k}/{total}" if total > 1 else None)
+
+
+async def make_jobs_from_order(order: dict):
+    for lab, unit, count in label_units(await labels_for_order(order)):
+        png = render_label(lab["name"], random.choice(MESSAGES), lab["segs"], lab["temp"], lab["extras"], count)
+        with db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
+                (str(uuid.uuid4()), order.get("id", ""), lab["line_uid"], unit, png))
 
 
 def payment_age_minutes(payment: dict) -> float:
@@ -629,8 +649,9 @@ SAMPLE = [{"text": "¾"}, {"text": "ST"}, {"text": "SOY", "milk": True}, {"text"
 
 
 @app.get("/preview")
-def preview(name: str = "JAMIE", msg: str = "Have a great day!", temp: str = "WARM"):
-    return Response(content=render_label(name.upper(), msg, SAMPLE, temp or None), media_type="image/png")
+def preview(name: str = "JAMIE", msg: str = "Have a great day!", temp: str = "WARM", count: str = ""):
+    return Response(content=render_label(name.upper(), msg, SAMPLE, temp or None, None, count or None),
+                    media_type="image/png")
 
 
 def _admin(key: str):
@@ -681,7 +702,7 @@ async def admin_recent(key: str = "", n: int = 8):
                           for li in o.get("line_items") or [])
         labs = await labels_for_order(o)
         imgs = "".join(
-            f'<img src="data:image/png;base64,{base64.b64encode(render_label(l["name"], "Have a great day!", l["segs"], l["temp"], l["extras"])).decode()}">'
-            for l in labs) or "<p><i>no label</i></p>"
+            f'<img src="data:image/png;base64,{base64.b64encode(render_label(l["name"], "Have a great day!", l["segs"], l["temp"], l["extras"], c)).decode()}">'
+            for l, _, c in label_units(labs)) or "<p><i>no label</i></p>"
         html.append(f'<div class="o"><b>{(o.get("closed_at") or "")[:16]}</b><br><small>{items}</small><br>{imgs}</div>')
     return _page("Recent orders", "".join(html))
