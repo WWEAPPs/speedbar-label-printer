@@ -102,7 +102,7 @@ We will calibrate these values on the real printer:
 
 Do not tune them by guessing. Print a calibration sample first.
 
-## Version 0.8.0 (Dec 2026): label format
+## Version 0.8.2 (Dec 2026): label format
 
 Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 276; "Top Margin" = 5 mm, the minimum):
 
@@ -110,9 +110,9 @@ Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 2
    (ticket name, pickup recipient, or the Square customer's first name; blank if none).
 2. Short rotating message (`MESSAGES` in `app.py`), then toppings flush right
    (`NOC`, `XCHOC`, `CHOC`, `CIN`, `NOFRO`, `XFRO`). If both do not fit, only the toppings print.
-3. Drink instructions, centred, one line with a fixed height (long orders get narrower letters, not smaller ones):
+3. Drink instructions, centred, one line with a fixed height capped at about 7 mm (long orders get narrower letters, not smaller ones):
    `½`/`¾` full, `ST`/`W`, milk in a black box (`SOY`, `S` skim, `O` oat, `A` almond, `Z` lactose free;
-   Full Cream is not printed, except `FC` for a dash of milk), syrup (`C` caramel, `V` vanilla, `HZ` hazelnut),
+   Full Cream is not printed), a dash of milk printed small (`M`, `SM`, `SOY M`, `O M`, `A M`, `Z M`, `LEMON`, `WATER`), syrup (`C` caramel, `V` vanilla, `HZ` hazelnut),
    `D` underlined for decaf, drink (`C` cappuccino, `F` flat white, `L` latte, `SB` espresso, `ST SB` double espresso,
    `PL` piccolo, `MAC` macchiato, `LB` long black, `CHAI`, `HC` hot chocolate, `MATCHA`, `MOCHA`, `MASALA`;
    teas `EBT`, `GT`, `PPT`, `CHAMOT`, `EGT`, `LGT`; others print their Square name),
