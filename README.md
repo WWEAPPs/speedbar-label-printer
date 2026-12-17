@@ -117,8 +117,9 @@ Label (40 mm roll, printer "Printable Area" = 32 mm, "Top Margin" = 5 mm, which 
 4. Extras and item notes on the left (toppings, `HERE`, `BYO`), `WARM` or `ICED` on the right.
 
 Rules:
-- Only items in `LABEL_CATEGORIES` get a label (default: SB Hot Coffee, SB Hot Drinks, SB Hot Tea, SB Iced Drinks,
-  SB Milkshakes, SB Smoothies, SB Special Drinks). Food and fridge drinks do not.
+- Only hot drinks get a label: items in `LABEL_CATEGORIES` (default: SB Hot Coffee, SB Hot Drinks, SB Hot Tea).
+  Food and cold drinks (iced, smoothies, milkshakes) do not. If the catalog cannot be read, only known coffee names print.
+- Orders with several drinks print `1/3`, `2/3`, `3/3` top left (same bill only).
 - A custom amount prints its note; with no note it prints nothing.
 - Payments older than `MAX_PAYMENT_AGE_MIN` (default 10) are ignored, so old orders never print after a restart.
 
