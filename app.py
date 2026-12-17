@@ -19,7 +19,11 @@ import random
 import hashlib
 import sqlite3
 import uuid
+import time
+import asyncio
+import logging
 from datetime import datetime, timezone
+from urllib.parse import unquote
 from pathlib import Path
 from typing import Optional
 
@@ -31,7 +35,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.8.2"
+VERSION = "0.9.0"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -130,9 +134,89 @@ def init_db():
             UNIQUE(order_id, line_uid, unit_index))""")
 
 
+log = logging.getLogger("uvicorn.error")
+HTTP: Optional[httpx.AsyncClient] = None       # one connection to Square, reused (no new TLS handshake per call)
+
+# catalog loaded in memory at start-up and refreshed every few hours
+CAT_NAMES: dict[str, str] = {}                 # category id -> upper-case name
+ITEM_CATS: dict[str, set] = {}                 # item id -> category ids
+VAR_ITEM: dict[str, str] = {}                  # variation id -> item id
+MOD_LIST: dict[str, tuple] = {}                # modifier id -> (list id, list name)
+CATALOG_LOADED_AT = 0.0
+CATALOG_REFRESH_S = 3 * 3600
+
+PRINTER = {"last_poll": 0.0, "status": ""}     # what the printer reported in its last poll
+JOB_T: dict[str, tuple] = {}                   # job id -> (payment epoch, queued epoch), for timing logs
+
+
+def client() -> httpx.AsyncClient:
+    global HTTP
+    if HTTP is None or HTTP.is_closed:
+        HTTP = httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_keepalive_connections=10, keepalive_expiry=300))
+    return HTTP
+
+
+async def load_catalog():
+    global CAT_NAMES, ITEM_CATS, VAR_ITEM, MOD_LIST, CATALOG_LOADED_AT
+    cats, item_cats, var_item, mod_list = {}, {}, {}, {}
+    cursor, pages = None, 0
+    while True:
+        path = "/v2/catalog/list?types=ITEM,CATEGORY,MODIFIER_LIST"
+        if cursor:
+            path += f"&cursor={cursor}"
+        data = await square_get(path)
+        for o in data.get("objects") or []:
+            t = o.get("type")
+            if t == "CATEGORY":
+                name = (o.get("category_data") or {}).get("name")
+                if name:
+                    cats[o["id"]] = name.strip().upper()
+            elif t == "ITEM":
+                idata = o.get("item_data") or {}
+                ids = {c.get("id") for c in idata.get("categories") or [] if c.get("id")}
+                if idata.get("category_id"):
+                    ids.add(idata["category_id"])
+                if (idata.get("reporting_category") or {}).get("id"):
+                    ids.add(idata["reporting_category"]["id"])
+                item_cats[o["id"]] = ids
+                for v in idata.get("variations") or []:
+                    var_item[v["id"]] = o["id"]
+            elif t == "MODIFIER_LIST":
+                ldata = o.get("modifier_list_data") or {}
+                for m in ldata.get("modifiers") or []:
+                    mod_list[m["id"]] = (o["id"], ldata.get("name", ""))
+        cursor, pages = data.get("cursor"), pages + 1
+        if not cursor or pages > 50:
+            break
+    CAT_NAMES, ITEM_CATS, VAR_ITEM, MOD_LIST = cats, item_cats, var_item, mod_list
+    CATALOG_LOADED_AT = time.time()
+    log.info("CATALOG loaded: %d items, %d variations, %d categories, %d modifiers",
+             len(item_cats), len(var_item), len(cats), len(mod_list))
+
+
+async def catalog_loop():
+    while True:
+        try:
+            await load_catalog()
+            await asyncio.sleep(CATALOG_REFRESH_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                  # never stop the service; try again in a minute
+            log.warning("CATALOG load failed: %s", e)
+            await asyncio.sleep(60)
+
+
 @app.on_event("startup")
-def startup():
+async def startup():
     init_db()
+    if ACCESS_TOKEN:
+        asyncio.create_task(catalog_loop())
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    if HTTP is not None:
+        await HTTP.aclose()
 
 
 def cache_get(key: str):
@@ -172,17 +256,15 @@ def _headers():
 
 
 async def square_get(path: str):
-    async with httpx.AsyncClient(timeout=12) as client:
-        r = await client.get(f"{SQUARE_BASE_URL}{path}", headers=_headers())
-        r.raise_for_status()
-        return r.json()
+    r = await client().get(f"{SQUARE_BASE_URL}{path}", headers=_headers())
+    r.raise_for_status()
+    return r.json()
 
 
 async def square_post(path: str, body: dict):
-    async with httpx.AsyncClient(timeout=12) as client:
-        r = await client.post(f"{SQUARE_BASE_URL}{path}", headers=_headers(), json=body)
-        r.raise_for_status()
-        return r.json()
+    r = await client().post(f"{SQUARE_BASE_URL}{path}", headers=_headers(), json=body)
+    r.raise_for_status()
+    return r.json()
 
 
 async def catalog_object(object_id: str) -> dict:
@@ -198,6 +280,8 @@ async def catalog_object(object_id: str) -> dict:
 
 async def modifier_list(modifier_id: str) -> tuple[Optional[str], str]:
     """(modifier list id, modifier list name) for a modifier."""
+    if modifier_id in MOD_LIST:                    # catalog already in memory: no call to Square
+        return MOD_LIST[modifier_id]
     data = await catalog_object(modifier_id)
     mlid = ((data.get("object") or {}).get("modifier_data") or {}).get("modifier_list_id")
     if not mlid:
@@ -211,6 +295,9 @@ async def modifier_list(modifier_id: str) -> tuple[Optional[str], str]:
 
 async def item_categories(variation_id: str) -> set[str]:
     """Upper-case names of the categories of the item that owns this variation."""
+    item_id = VAR_ITEM.get(variation_id) or (variation_id if variation_id in ITEM_CATS else None)
+    if item_id and all(c in CAT_NAMES for c in ITEM_CATS.get(item_id, ())):
+        return {CAT_NAMES[c] for c in ITEM_CATS[item_id]}
     data = await catalog_object(variation_id)
     obj = data.get("object") or {}
     item = None
@@ -579,9 +666,26 @@ async def labels_for_order(order: dict) -> list[dict]:
     """Every label of an order, without queueing: [{line_uid, qty, png, why}]."""
     if LOCATION_ID and order.get("location_id") != LOCATION_ID:
         return []
-    name = await customer_name(order)
+    items = order.get("line_items") or []
+    var_ids = list({it["catalog_object_id"] for it in items
+                    if it.get("catalog_object_id") and it.get("item_type") != "CUSTOM_AMOUNT"})
+    mod_ids = list({m["catalog_object_id"] for it in items for m in it.get("modifiers") or []
+                    if m.get("catalog_object_id")})
+
+    async def safe(coro):
+        try:
+            return await coro
+        except Exception as e:                    # a failed lookup is handled per item below
+            return e
+
+    # all lookups at the same time instead of one after another
+    res = await asyncio.gather(customer_name(order), *[safe(item_categories(v)) for v in var_ids],
+                               *[safe(modifier_list(m)) for m in mod_ids])
+    name = res[0]
+    cats_by_var = dict(zip(var_ids, res[1:1 + len(var_ids)]))
+    list_by_mod = dict(zip(mod_ids, res[1 + len(var_ids):]))
     out = []
-    for item in order.get("line_items") or []:
+    for item in items:
         line_uid = item.get("uid") or str(uuid.uuid4())
         qty = max(1, int(float(item.get("quantity", "1") or 1)))
         cat_id = item.get("catalog_object_id")
@@ -594,23 +698,19 @@ async def labels_for_order(order: dict) -> list[dict]:
             segs, temp, extras, tops = [{"text": note[:24]}], None, [], []
         else:
             if LABEL_CATEGORIES:
-                try:
-                    cats = await item_categories(cat_id)
+                cats = cats_by_var.get(cat_id)
+                if isinstance(cats, set):
                     if not (cats & LABEL_CATEGORIES):
                         continue              # food, cold drinks, etc.
-                except Exception:
-                    # catalog lookup failed: print only if the name is a known hot drink
-                    if drink_code(item.get("name") or "")[0] not in KNOWN_HOT:
-                        continue
+                elif drink_code(item.get("name") or "")[0] not in KNOWN_HOT:
+                    continue                  # catalog lookup failed: print only known hot drink names
             mods = []
             for m in item.get("modifiers") or []:
                 list_name, is_milk = "", False
-                if m.get("catalog_object_id"):
-                    try:
-                        mlid, list_name = await modifier_list(m["catalog_object_id"])
-                        is_milk = mlid in MILK_MODIFIER_LIST_IDS
-                    except Exception:
-                        pass
+                found = list_by_mod.get(m.get("catalog_object_id"))
+                if isinstance(found, tuple):
+                    mlid, list_name = found
+                    is_milk = mlid in MILK_MODIFIER_LIST_IDS
                 mods.append({"name": m.get("name") or "", "list_name": list_name, "is_milk": is_milk})
             segs, temp, extras, tops = build_label(item, mods)
         out.append({"line_uid": line_uid, "qty": qty, "name": name, "segs": segs, "temp": temp, "extras": extras,
@@ -628,25 +728,39 @@ def label_units(labs: list[dict]):
             yield lab, unit, (f"{k}/{total}" if total > 1 else None)
 
 
-async def make_jobs_from_order(order: dict):
+async def make_jobs_from_order(order: dict, pay_epoch: Optional[float] = None) -> int:
+    """Queue the labels of an order; returns how many new labels were queued."""
+    new = 0
     for lab, unit, count in label_units(await labels_for_order(order)):
         png = render_label(lab["name"], random.choice(MESSAGES), lab["segs"], lab["temp"], lab["extras"], count,
                            lab.get("tops"))
+        job_id = str(uuid.uuid4())
         with db() as conn:
-            conn.execute(
+            added = conn.execute(
                 "INSERT OR IGNORE INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
-                (str(uuid.uuid4()), order.get("id", ""), lab["line_uid"], unit, png))
+                (job_id, order.get("id", ""), lab["line_uid"], unit, png)).rowcount
+        if added:
+            new += 1
+            JOB_T[job_id] = (pay_epoch, time.time())
+    return new
+
+
+def payment_epoch(payment: dict) -> Optional[float]:
+    ts = payment.get("created_at")
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() if ts else None
+    except ValueError:
+        return None
 
 
 def payment_age_minutes(payment: dict) -> float:
-    ts = payment.get("created_at")
-    if not ts:
-        return 0.0
-    try:
-        t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        return (datetime.now(timezone.utc) - t).total_seconds() / 60
-    except ValueError:
-        return 0.0
+    t = payment_epoch(payment)
+    return (time.time() - t) / 60 if t else 0.0
+
+
+def order_has_jobs(order_id: str) -> bool:
+    with db() as conn:
+        return bool(conn.execute("SELECT 1 FROM print_jobs WHERE order_id=? LIMIT 1", (order_id,)).fetchone())
 
 
 @app.post("/square/webhook")
@@ -671,9 +785,19 @@ async def square_webhook(request: Request):
             mark_event(event_id)
             return {"ok": True, "ignored_old": True}
         order_id = payment.get("order_id")
+        pay_key = f"pay:{payment.get('id')}"
+        # Square notifies each payment twice (created + updated): do the work only once
+        if event_seen(pay_key) or (order_id and order_has_jobs(order_id)):
+            mark_event(event_id)
+            return {"ok": True, "duplicate": True}
         if order_id:
+            t0 = time.time()
             order = (await square_get(f"/v2/orders/{order_id}")).get("order") or {}
-            await make_jobs_from_order(order)
+            pay_t = payment_epoch(payment)
+            n = await make_jobs_from_order(order, pay_t)
+            log.info("SALE %s: %d label(s) queued in %d ms; %.1f s after payment",
+                     (order_id or "")[-6:], n, (time.time() - t0) * 1000, (time.time() - pay_t) if pay_t else -1)
+        mark_event(pay_key)
     mark_event(event_id)
     return {"ok": True}
 
@@ -695,6 +819,12 @@ def _token(request: Request):
 async def cloudprnt_poll(request: Request):
     if not printer_allowed(request):
         raise HTTPException(status_code=401, detail="Unknown printer")
+    try:
+        body = await request.json()
+        PRINTER["status"] = unquote(str(body.get("statusCode", "")))
+    except Exception:
+        pass
+    PRINTER["last_poll"] = time.time()
     with db() as conn:
         job = conn.execute("SELECT id FROM print_jobs WHERE state='READY' ORDER BY created_at ASC LIMIT 1").fetchone()
     if not job:
@@ -725,6 +855,11 @@ async def cloudprnt_delete(request: Request):
     if token:
         with db() as conn:
             conn.execute("UPDATE print_jobs SET state='PRINTED', printed_at=CURRENT_TIMESTAMP WHERE id=?", (token,))
+        t = JOB_T.pop(token, None)
+        if t:
+            pay_t, queued_t = t
+            log.info("PRINTED: %.1f s after payment (%.1f s waiting for the printer)",
+                     (time.time() - pay_t) if pay_t else -1, time.time() - queued_t)
     return Response(status_code=200)
 
 
@@ -733,8 +868,13 @@ async def cloudprnt_delete(request: Request):
 def health():
     with db() as conn:
         ready = conn.execute("SELECT COUNT(*) c FROM print_jobs WHERE state='READY'").fetchone()["c"]
+    since = round(time.time() - PRINTER["last_poll"]) if PRINTER["last_poll"] else None
     return {"ok": True, "ready_jobs": ready, "width_dots": PRINT_WIDTH, "label_height_dots": LABEL_HEIGHT,
-            "version": VERSION}
+            "version": VERSION,
+            "printer_online": since is not None and since < 30,
+            "printer_last_poll_s": since,
+            "printer_status": PRINTER["status"],
+            "catalog_loaded_min_ago": round((time.time() - CATALOG_LOADED_AT) / 60) if CATALOG_LOADED_AT else None}
 
 
 SAMPLE = [{"text": "¾"}, {"text": "ST"}, {"text": "SOY", "milk": True}, {"text": "C"},

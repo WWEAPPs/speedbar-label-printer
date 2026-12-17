@@ -102,7 +102,7 @@ We will calibrate these values on the real printer:
 
 Do not tune them by guessing. Print a calibration sample first.
 
-## Version 0.8.2 (Dec 2026): label format
+## Version 0.9.0 (Dec 2026): label format
 
 Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 276; "Top Margin" = 5 mm, the minimum):
 
@@ -130,5 +130,13 @@ Tools (need the `ADMIN_KEY` environment variable):
 - `/admin/test?key=...` prints one sample label.
 - `/admin/recent?key=...&n=8` shows the labels of the last orders (open and completed) without printing them.
 - `/preview` shows a sample label (no key needed).
+- `/health` also shows whether the printer is online, how many seconds ago it last polled, its status, and when the catalog was loaded.
+
+Speed:
+- One reused connection to Square; the Square catalog is loaded into memory at start-up and refreshed every 3 hours,
+  so a sale needs a single call to Square (the order). Lookups that are still needed run in parallel.
+- Square notifies each payment twice; the second notice is ignored.
+- The logs show `SALE ...` (labels queued, ms, seconds after payment) and `PRINTED ...` (seconds after payment).
+- Printer polling time: 2 seconds (printer web configuration, CloudPRNT).
 
 Fonts (DejaVu, free licence) are included in the repository so the server does not depend on system fonts.
