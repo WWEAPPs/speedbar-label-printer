@@ -102,31 +102,32 @@ We will calibrate these values on the real printer:
 
 Do not tune them by guessing. Print a calibration sample first.
 
-## Version 0.7.0 (Dec 2026): new label format
+## Version 0.8.0 (Dec 2026): label format
 
-Label (40 mm roll, printer "Printable Area" = 32 mm, "Top Margin" = 5 mm, which is the minimum):
+Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 276; "Top Margin" = 5 mm, the minimum):
 
-1. Customer name (ticket name, pickup recipient, or the Square customer's first name). Blank if none.
-2. Short rotating message (`MESSAGES` in `app.py`).
-3. Drink instructions on one line with a fixed height; long orders get narrower letters, not smaller ones.
-   Order: `½`/`¾` full, `ST`/`W`, milk in a black box (Full Cream is not printed, except as `FC` when it is a dash of milk),
-   syrup (`C` caramel, `V` vanilla, `H` hazelnut), `D` underlined for decaf, drink
-   (`C` cappuccino, `F` flat white, `L` latte, `SB` espresso, `PL` piccolo, `LB` long black, `CHAI`, `MATCHA`, `MOCHA`, `MASALA`;
-   any other drink prints its Square name), `!` extra hot, sugar (number) or Equal (`2eq`) smaller and lowered.
-   Lactose free prints a circled Z.
-4. Extras and item notes on the left (toppings, `HERE`, `BYO`), `WARM` or `ICED` on the right.
+1. `1/3`, `2/3`... flush left when the same bill has several hot drinks; customer name centred
+   (ticket name, pickup recipient, or the Square customer's first name; blank if none).
+2. Short rotating message (`MESSAGES` in `app.py`), then toppings flush right
+   (`NOC`, `XCHOC`, `CHOC`, `CIN`, `NOFRO`, `XFRO`). If both do not fit, only the toppings print.
+3. Drink instructions, centred, one line with a fixed height (long orders get narrower letters, not smaller ones):
+   `½`/`¾` full, `ST`/`W`, milk in a black box (`SOY`, `S` skim, `O` oat, `A` almond, `Z` lactose free;
+   Full Cream is not printed, except `FC` for a dash of milk), syrup (`C` caramel, `V` vanilla, `HZ` hazelnut),
+   `D` underlined for decaf, drink (`C` cappuccino, `F` flat white, `L` latte, `SB` espresso, `ST SB` double espresso,
+   `PL` piccolo, `LB` long black, `CHAI`, `HC` hot chocolate, `MATCHA`, `MOCHA`, `MASALA`; others print their Square name),
+   `!` extra hot, then sugar (number) or Equal (`2eq`) small and lowered, the size of WARM.
+4. Extras and item notes on the left (`HERE`, `BYO`...), `WARM` or `ICED` on the right; 1 mm of paper below.
 
 Rules:
 - Only hot drinks get a label: items in `LABEL_CATEGORIES` (default: SB Hot Coffee, SB Hot Drinks, SB Hot Tea).
-  Food and cold drinks (iced, smoothies, milkshakes) do not. If the catalog cannot be read, only known coffee names print.
-- Orders with several drinks print `1/3`, `2/3`, `3/3` top left (same bill only).
-- A custom amount prints its note; with no note it prints nothing.
+  If the catalog cannot be read, only known drink names print. Custom amounts print only if their note names a drink.
 - Payments older than `MAX_PAYMENT_AGE_MIN` (default 10) are ignored, so old orders never print after a restart.
+- Size (Reg / Large) is not printed.
 
 Tools (need the `ADMIN_KEY` environment variable):
 - `/admin/clear?key=...` empties the print queue.
 - `/admin/test?key=...` prints one sample label.
-- `/admin/recent?key=...&n=8` shows the labels of the last orders without printing them.
+- `/admin/recent?key=...&n=8` shows the labels of the last orders (open and completed) without printing them.
 - `/preview` shows a sample label (no key needed).
 
 Fonts (DejaVu, free licence) are included in the repository so the server does not depend on system fonts.
