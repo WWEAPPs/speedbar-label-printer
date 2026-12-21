@@ -56,6 +56,9 @@ LABEL_CATEGORIES = {
 }
 # Payments older than this are ignored, so a restart or a printer that was off never prints old orders.
 MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
+# Calibration: heights (in dots) of the corner-test labels queued once at start-up, e.g. "195,152,131".
+# Leave empty in normal use.
+CAL_HEIGHTS = [int(x) for x in os.getenv("CAL_HEIGHTS", "").replace(" ", "").split(",") if x.isdigit()]
 
 # ---------------------------------------------------------------- layout
 PRINT_WIDTH = int(os.getenv("PRINT_WIDTH_DOTS", "256"))      # 32 mm at 8 dots/mm
@@ -209,6 +212,8 @@ async def catalog_loop():
 @app.on_event("startup")
 async def startup():
     init_db()
+    for h in CAL_HEIGHTS:
+        queue_calibration(h)
     if ACCESS_TOKEN:
         asyncio.create_task(catalog_loop())
 
@@ -661,6 +666,55 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
     return buf.getvalue()
 
 
+def render_calibration(height: int) -> bytes:
+    """Corner-test label: letters and a 1-dot line touching every edge of the image, to see on paper
+    what the printer really prints and how long the cut label is for a given height in dots."""
+    height = max(60, min(int(height), 400))
+    w = PRINT_WIDTH
+    img = Image.new("L", (w, height), 255)
+    d = ImageDraw.Draw(img)
+    f = _f(BODY_FONT, 20)
+
+    def put(text, left=None, right=None, top=None, bottom=None):
+        l, t, r, b = d.textbbox((0, 0), text, font=f, anchor="ls")
+        x = -l if left is not None else (right - r + 1)
+        y = (top - t) if top is not None else (bottom - b + 1)
+        d.text((x, y), text, font=f, fill=0, anchor="ls")
+        return b - t
+
+    row = put("AA", left=0, top=0)
+    put("BB", right=w - 1, top=0)
+    put("A", left=0, top=row + 3)
+    put("B", right=w - 1, top=row + 3)
+    put("DD", left=0, bottom=height - 1)
+    put("DD", right=w - 1, bottom=height - 1)
+    put("D", left=0, bottom=height - 1 - row - 3)
+    put("D", right=w - 1, bottom=height - 1 - row - 3)
+
+    # 1-dot lines on the four edges, broken in the middle so the letters stay readable
+    for x0, x1 in ((w // 3, 2 * w // 3),):
+        d.line((x0, 0, x1, 0), fill=0)
+        d.line((x0, height - 1, x1, height - 1), fill=0)
+    d.line((0, height // 3, 0, 2 * height // 3), fill=0)
+    d.line((w - 1, height // 3, w - 1, 2 * height // 3), fill=0)
+
+    label = f"{height} = {height / 8:.1f}mm"
+    cf = _f(BODY_FONT, 18)
+    l, t, r, b = d.textbbox((0, 0), label, font=cf, anchor="ls")
+    d.text(((w - (r - l)) // 2 - l, (height - (b - t)) // 2 - t), label, font=cf, fill=0, anchor="ls")
+
+    buf = io.BytesIO()
+    img.convert("1", dither=Image.NONE).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def queue_calibration(height: int):
+    with db() as conn:
+        conn.execute("INSERT INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
+                     (str(uuid.uuid4()), f"cal-{uuid.uuid4()}", "cal", 1, render_calibration(height)))
+    log.info("CALIBRATION label queued: %d dots", height)
+
+
 # ---------------------------------------------------------------- orders -> jobs
 async def labels_for_order(order: dict) -> list[dict]:
     """Every label of an order, without queueing: [{line_uid, qty, png, why}]."""
@@ -918,6 +972,14 @@ def admin_test(key: str = ""):
         conn.execute("INSERT INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
                      (str(uuid.uuid4()), f"test-{uuid.uuid4()}", "test", 1, png))
     return _page("Test label", "<h1>Test label queued</h1><p>It should print within a few seconds.</p>")
+
+
+@app.get("/admin/calibrate")
+def admin_calibrate(key: str = "", h: int = 195):
+    """Queue one corner-test label of the given height in dots."""
+    _admin(key)
+    queue_calibration(h)
+    return _page("Calibration label", f"<h1>Calibration label queued</h1><p>{h} dots.</p>")
 
 
 @app.get("/admin/recent")
