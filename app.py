@@ -1,13 +1,13 @@
 """Speed Bar: Square -> Star TSP100IV SK label engine (CloudPRNT).
 
 Label layout (40 mm linerless roll, printer "Printable Area" = 32 mm):
-  line 1  customer name, centred
-  line 2  short rotating message, centred, italic
+  line 1  "1/3" at the left edge, customer name centred, WARM / ICED at the right edge
+  line 2  short rotating message, italic; extras, notes and toppings at the right (then no message if both do not fit)
   line 3  drink instructions, one line, FIXED HEIGHT (long orders get narrower letters):
           1/2|3/4 full -> ST|W -> [milk] (white on black, nothing for Full Cream)
           -> syrup (C/V/H) -> D (decaf, underlined) -> drink (C, F, L, SB, PL, LB ...)
           -> ! (extra hot) -> sugar / Equal (smaller, lowered)
-  line 4  extras and notes on the left, WARM / ICED on the right
+Printed height 131 dots (16.4 mm); the printer adds about 8.5 mm of blank paper, so the cut label is about 24.5 mm.
 """
 import os
 import re
@@ -36,7 +36,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.9.1"
+VERSION = "0.10.0"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -57,24 +57,27 @@ LABEL_CATEGORIES = {
 }
 # Payments older than this are ignored, so a restart or a printer that was off never prints old orders.
 MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
+# Paper test: while the clock is before this moment (epoch seconds, UTC), a few sample labels are queued at start-up.
+# It expires on its own, so a later restart never prints them again.
+TEST_UNTIL = float(os.getenv("TEST_UNTIL", "0") or 0)
 MEM_TRACE = os.getenv("MEM_TRACE", "0") == "1"      # also log which lines of code hold the memory (slower)
 MEM_LOG_S = int(os.getenv("MEM_LOG_S", "600"))
 
 # ---------------------------------------------------------------- layout
 PRINT_WIDTH = int(os.getenv("PRINT_WIDTH_DOTS", "256"))      # 32 mm at 8 dots/mm
-LABEL_HEIGHT = int(os.getenv("MIN_LABEL_HEIGHT_DOTS", "195"))  # about 24 mm
-TOP_MARGIN = 6         # under 1 mm (the printer already adds its own 5 mm)
-NAME_MAX = 38
+LABEL_HEIGHT = int(os.getenv("LABEL_HEIGHT_DOTS", "131"))  # 16.4 mm printed; with the printer's own blank paper the cut label is about 24.5 mm, its minimum
+TOP_MARGIN = 2         # the printer already adds about 6 mm of blank paper above
+NAME_MAX = 34
 NAME_MIN = 22
 MSG_SIZE = 20
-MSG_GAP = 9             # name -> message (a little tighter)
-BODY_GAP = 16
+MSG_GAP = 5             # name -> message
+BODY_GAP = 7
 LINE_GAP = 10
 TEMP_SIZE = 22
 COUNT_SIZE = 20       # "1/3" top left, about 2 mm tall
 TOP_SIZE = 20         # toppings after the message (NOFRO, CIN...)
 EDGE = 3              # tiny margin for "1/3" (left) and toppings (right)
-BOTTOM_MARGIN = 8     # a little paper under the last line (1 mm)
+BOTTOM_MARGIN = 10    # room under the drink line for the lowered sugar / Equal
 MAX_LINE_H = 58       # ceiling for the instruction line (about 7 mm), so short orders are not huge
 SUGAR_DROP = 8        # sugar / Equal sit this much below the line, like a subscript
 BODY_BASE = 40         # instruction line is drawn at this size, then fitted
@@ -262,6 +265,8 @@ async def mem_loop():
 async def startup():
     init_db()
     asyncio.create_task(mem_loop())
+    if time.time() < TEST_UNTIL:
+        queue_samples()
     if ACCESS_TOKEN:
         asyncio.create_task(catalog_loop())
 
@@ -592,30 +597,38 @@ def _seg_images(segs, size):
 def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] = None,
                  extras: Optional[list[str]] = None, count: Optional[str] = None,
                  tops: Optional[list[str]] = None) -> bytes:
-    """Line 1: "2/3" small at the left edge, name centred.
-    Line 2: message, then toppings (NOFRO, CIN...); if both do not fit, toppings only."""
+    """Compact label, three lines (the printer adds about 8.5 mm of blank paper on its own):
+    Line 1: "2/3" small at the left edge, name centred in the free space, WARM / ICED at the right edge.
+    Line 2: message, then extras and toppings (HERE, BYO, NOFRO, CIN...) at the right; if both do not fit, no message.
+    Line 3: drink instructions, fixed height."""
     img = Image.new("L", (PRINT_WIDTH, LABEL_HEIGHT), 255)
     d = ImageDraw.Draw(img)
     rl, rt, rr, rb = d.textbbox((0, 0), "JAMIE", font=_f(NAME_FONT, NAME_MAX), anchor="ls")
-    y = TOP_MARGIN - rt + rb               # the name line always keeps its space
-    side = 0
+    name_base = TOP_MARGIN - rt            # baseline of the name line
+    y = name_base + rb                     # the name line always keeps its space
+    left = right = 0
     if count:
         cf = _f(BODY_FONT, COUNT_SIZE)
         cl, ct, cr, cb = d.textbbox((0, 0), count, font=cf, anchor="ls")
         d.text((-cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")   # flush left
-        side = (cr - cl) + 6
+        left = (cr - cl) + 6
+    tf = _f(BODY_FONT, TEMP_SIZE)
+    if temp:                               # WARM / ICED: top right corner, on the name's baseline
+        tl, tt, tr, tb = d.textbbox((0, 0), temp, font=tf, anchor="ls")
+        d.text((PRINT_WIDTH - (tr - tl) - tl, name_base), temp, font=tf, fill=0, anchor="ls")
+        right = (tr - tl) + 6
     if name:
-        room = PRINT_WIDTH - 2 * side      # centred name never touches the count
+        room = PRINT_WIDTH - left - right  # name centred between the count and WARM / ICED
         size = NAME_MAX
         while size > 16 and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > room:
             size -= 1
         nf = _f(NAME_FONT, size)
         nl, nt, nr, nb = d.textbbox((0, 0), name, font=nf, anchor="ls")
-        d.text(((PRINT_WIDTH - (nr - nl)) // 2 - nl, TOP_MARGIN - nt), name, font=nf, fill=0, anchor="ls")
+        d.text((left + (room - (nr - nl)) // 2 - nl, name_base), name, font=nf, fill=0, anchor="ls")
 
-    # line 2: message + toppings
+    # line 2: message + extras and toppings (this line always keeps its space, so the drink line never moves)
     parts = []                             # (text, font)
-    tops_text = " ".join(tops or [])
+    tops_text = " ".join(list(extras or []) + list(tops or []))
     tpf = _f(BODY_FONT, TOP_SIZE)
     if tops_text:
         while tpf.size > 12 and d.textbbox((0, 0), tops_text, font=tpf, anchor="ls")[2] > PRINT_WIDTH:
@@ -632,13 +645,12 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
             parts.append((message, mf))
     if tops_text:
         parts.append((tops_text, tpf))
+    ml, mt, mr, mb = d.textbbox((0, 0), "Hg", font=_f(MSG_FONT, MSG_SIZE), anchor="ls")
+    base = y + MSG_GAP - mt
     if parts:
         boxes = [d.textbbox((0, 0), t, font=f, anchor="ls") for t, f in parts]
-        top = min(b[1] for b in boxes)
-        bot = max(b[3] for b in boxes)
-        base = y + MSG_GAP - top
         right_edge = PRINT_WIDTH
-        if tops_text:                      # toppings always flush right
+        if tops_text:                      # extras and toppings always flush right
             t_, f_ = parts[-1]
             b = boxes[-1]
             right_edge = PRINT_WIDTH - EDGE - (b[2] - b[0])
@@ -648,13 +660,10 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
             t_, f_ = parts[0]
             b = boxes[0]
             d.text(((right_edge - (b[2] - b[0])) // 2 - b[0], base), t_, font=f_, fill=0, anchor="ls")
-        y = base + bot
+    y = base + mb
 
-    tf = _f(BODY_FONT, TEMP_SIZE)
-    tl, tt, tr, tb = d.textbbox((0, 0), "WARM", font=tf, anchor="ls")
-    temp_h = LINE_GAP + (tb - tt)
     top = y + BODY_GAP
-    slot = max(20, LABEL_HEIGHT - BOTTOM_MARGIN - top - temp_h)
+    slot = max(20, LABEL_HEIGHT - BOTTOM_MARGIN - top)
     line_h = min(slot, MAX_LINE_H)                     # fixed height, with a ceiling
     slot_top, top = top, top + (slot - line_h) // 2    # line centred in its space
 
@@ -693,22 +702,6 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
             d.text((x - sb[0], baseline + SUGAR_DROP), sugar, font=sf, fill=0, anchor="ls")
     elif sugar:
         d.text(((PRINT_WIDTH - (sb[2] - sb[0])) // 2 - sb[0], top + line_h // 2), sugar, font=sf, fill=0, anchor="ls")
-    bottom = slot_top + slot          # WARM / ICED stay at the bottom of the label
-
-    temp_w = 0
-    if temp:
-        tl, tt, tr, tb = d.textbbox((0, 0), temp, font=tf, anchor="ls")
-        temp_w = tr - tl
-        d.text((PRINT_WIDTH - temp_w - tl, bottom + LINE_GAP - tt), temp, font=tf, fill=0, anchor="ls")
-    if extras:
-        text = " ".join(extras)
-        room = PRINT_WIDTH - (temp_w + 10 if temp_w else 0)
-        ef = _f(BODY_FONT, TEMP_SIZE)
-        while ef.size > 10 and d.textbbox((0, 0), text, font=ef, anchor="ls")[2] > room:
-            ef = _f(BODY_FONT, ef.size - 1)
-        el, et, er, eb = d.textbbox((0, 0), text, font=ef, anchor="ls")
-        d.text((-el, bottom + LINE_GAP - tt), text, font=ef, fill=0, anchor="ls")
-
     buf = io.BytesIO()
     img.convert("1", dither=Image.NONE).save(buf, format="PNG")
     return buf.getvalue()
@@ -981,6 +974,23 @@ def health():
 
 SAMPLE = [{"text": "¾"}, {"text": "ST"}, {"text": "SOY", "milk": True}, {"text": "C"},
           {"text": "D", "underline": True}, {"text": "C"}, {"text": "3", "sub": True}]
+
+
+SAMPLE_LABELS = [   # name, message, instructions, WARM/ICED, extras, count, toppings
+    ("JAMIE", "Have a great day!", [{"text": "F"}], None, None, None, None),
+    ("JAMIE", "Enjoy your coffee!", SAMPLE, "WARM", ["HERE"], None, None),
+    ("CHRISTOPHER", "Make it a good one!", [{"text": "SOY", "milk": True}, {"text": "L"}, {"text": "2", "sub": True}],
+     "ICED", None, "2/3", None),
+    ("MARIA", "You've got this!", [{"text": "C"}, {"text": "!"}], "WARM", ["HERE", "BYO"], "1/3", ["NOC", "CIN"]),
+]
+
+
+def queue_samples():
+    with db() as conn:
+        for i, lab in enumerate(SAMPLE_LABELS, 1):
+            conn.execute("INSERT INTO print_jobs(id, order_id, line_uid, unit_index, png, state) VALUES (?,?,?,?,?,'READY')",
+                         (str(uuid.uuid4()), f"sample-{uuid.uuid4()}", "sample", i, render_label(*lab)))
+    log.info("SAMPLE labels queued: %d", len(SAMPLE_LABELS))
 
 
 @app.get("/preview")
