@@ -606,8 +606,9 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
     empty space that is free, in this order:
       WARM / ICED       -> drink line (right, then left; the drink line moves aside if that makes room)
                            -> message line -> name line.
-      extras / toppings -> message line (right, then left) -> drink line -> name line.
-    Last resort: the name gets narrower for WARM / ICED; the message is dropped for the extras."""
+      extras / toppings -> the side OPPOSITE to WARM / ICED first: message line -> drink line -> name line,
+                           then the same side.
+    Last resorts: the name gets narrower to make room beside it; only then the message is dropped for the extras."""
     W = PRINT_WIDTH
     GAP = 10                               # clear space between a floating item and the centred text
     img = Image.new("L", (W, LABEL_HEIGHT), 255)
@@ -697,40 +698,57 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
             half -= left_fixed[line]
         return half - used[(line, sd)]
 
-    def try_place(text, font, order, movable=True):
+    def try_place(text, font, order):
         w = box(text, font)[4]
         for line, sd in order:
             if w <= free(line, sd):
                 used[(line, sd)] += w + 6
                 placed.append((text, font, line, sd))
-                return True
-        if movable and (3, "R") in order:           # the drink line moves aside when the total room is enough
-            if drink_w + GAP + w + used[(3, "L")] + used[(3, "R")] <= W:
-                used[(3, "R")] += w + 6
-                placed.append((text, font, 3, "R"))
-                return True
-        return False
+                return sd
+        sd3 = next((sd for line, sd in order if line == 3), None)
+        if sd3 and drink_w + GAP + w + used[(3, "L")] + used[(3, "R")] <= W:
+            used[(3, sd3)] += w + 6                 # the drink line moves aside when the total room is enough
+            placed.append((text, font, 3, sd3))
+            return sd3
+        return None
+
+    def beside_name(text, font, sd):
+        """Last empty place: beside the name, which gets narrower (never below 20 px)."""
+        w = box(text, font)[4]
+        room = W - count_w - used[(1, "L")] - used[(1, "R")] - (w + 6) - 4
+        if name and box(name, _f(NAME_FONT, 20))[4] > room:
+            return False
+        if not name and room < 0:
+            return False
+        used[(1, sd)] += w + 6
+        placed.append((text, font, 1, sd))
+        return True
 
     narrow_name = False
-    if temp and not try_place(temp, tf, [(3, "R"), (3, "L"), (2, "R"), (2, "L"), (1, "R")]):
-        used[(1, "R")] += box(temp, tf)[4] + 6      # last resort: beside the name, which gets narrower
-        placed.append((temp, tf, 1, "R"))
-        narrow_name = True
+    temp_side = "R"
+    if temp:
+        temp_side = try_place(temp, tf, [(3, "R"), (3, "L"), (2, "R"), (2, "L"), (1, "R"), (1, "L")])
+        if not temp_side:
+            temp_side = "R"
+            beside_name(temp, tf, "R") or placed.append((temp, tf, 1, "R"))
+            narrow_name = True
     if side_text:
         while tpf.size > 12 and box(side_text, tpf)[4] > W:
             tpf = _f(BODY_FONT, tpf.size - 1)
-        if not try_place(side_text, tpf, [(2, "R"), (2, "L"), (3, "R"), (3, "L"), (1, "R")], movable=True):
-            message, msg_w, centred[2] = "", 0, 0    # last resort: no message, extras at the right of that line
-            if box(side_text, tpf)[4] <= free(2, "R"):
-                used[(2, "R")] += box(side_text, tpf)[4] + 6
-                placed.append((side_text, tpf, 2, "R"))
-            else:
-                placed.append((side_text, tpf, 2, "R"))
+        a = "L" if temp_side == "R" else "R"        # the extras look for ANOTHER empty place: the opposite side first
+        b = "R" if a == "L" else "L"
+        if not try_place(side_text, tpf, [(2, a), (3, a), (1, a), (2, b), (3, b), (1, b)]):
+            if beside_name(side_text, tpf, a) or beside_name(side_text, tpf, b):
+                narrow_name = True
+            else:                                   # nothing empty: no message, the extras take its line
+                message, msg_w, centred[2] = "", 0, 0
+                placed.append((side_text, tpf, 2, a))
+                used[(2, a)] += box(side_text, tpf)[4] + 6
 
     # ---- draw line 1
     if name:
         if narrow_name:
-            lo, hi = count_w, W - used[(1, "R")]
+            lo, hi = count_w + used[(1, "L")], W - used[(1, "R")]
             nf = fit_name(hi - lo - 4)
             nl, nt, nr, nb, nw = box(name, nf)
             d.text((lo + (hi - lo - nw) // 2 - nl, name_base), name, font=nf, fill=0, anchor="ls")
