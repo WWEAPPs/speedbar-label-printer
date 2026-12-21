@@ -24,6 +24,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from urllib.parse import unquote
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -35,7 +36,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -56,8 +57,8 @@ LABEL_CATEGORIES = {
 }
 # Payments older than this are ignored, so a restart or a printer that was off never prints old orders.
 MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
-MEM_TRACE = os.getenv("MEM_TRACE", "1") == "1"      # log where memory goes (diagnosis of the 512 MB restarts)
-MEM_LOG_S = int(os.getenv("MEM_LOG_S", "120"))
+MEM_TRACE = os.getenv("MEM_TRACE", "0") == "1"      # also log which lines of code hold the memory (slower)
+MEM_LOG_S = int(os.getenv("MEM_LOG_S", "600"))
 
 # ---------------------------------------------------------------- layout
 PRINT_WIDTH = int(os.getenv("PRINT_WIDTH_DOTS", "256"))      # 32 mm at 8 dots/mm
@@ -112,10 +113,22 @@ app = FastAPI(title="Speed Bar Square -> Star Label Engine", version=VERSION)
 
 
 # ---------------------------------------------------------------- storage
+@contextmanager
 def db():
+    """One short-lived connection: commit (or roll back) and always CLOSE it.
+
+    `with sqlite3.connect(...)` only commits; it leaves the connection open. The printer polls every 2 seconds,
+    so each poll left one open connection behind and the service passed its 512 MB about every 2.5 hours."""
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
