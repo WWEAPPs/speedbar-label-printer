@@ -56,9 +56,8 @@ LABEL_CATEGORIES = {
 }
 # Payments older than this are ignored, so a restart or a printer that was off never prints old orders.
 MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
-# Calibration: heights (in dots) of the corner-test labels queued once at start-up, e.g. "195,152,131".
-# Leave empty in normal use.
-CAL_HEIGHTS = [int(x) for x in os.getenv("CAL_HEIGHTS", "").replace(" ", "").split(",") if x.isdigit()]
+MEM_TRACE = os.getenv("MEM_TRACE", "1") == "1"      # log where memory goes (diagnosis of the 512 MB restarts)
+MEM_LOG_S = int(os.getenv("MEM_LOG_S", "120"))
 
 # ---------------------------------------------------------------- layout
 PRINT_WIDTH = int(os.getenv("PRINT_WIDTH_DOTS", "256"))      # 32 mm at 8 dots/mm
@@ -209,11 +208,47 @@ async def catalog_loop():
             await asyncio.sleep(60)
 
 
+def rss_mb() -> float:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) / 1024
+    except Exception:
+        pass
+    return -1.0
+
+
+async def mem_loop():
+    """Every few minutes, log how much memory the service uses and, with MEM_TRACE, the lines of code holding most of it."""
+    import gc
+    import tracemalloc
+    if MEM_TRACE:
+        tracemalloc.start(1)
+    while True:
+        try:
+            objs = gc.get_objects()
+            conns = sum(1 for o in objs if isinstance(o, sqlite3.Connection))
+            log.info("MEM: rss=%.0f MB, sqlite_connections=%d, objects=%d, tasks=%d",
+                     rss_mb(), conns, len(objs), len(asyncio.all_tasks()))
+            del objs
+            if MEM_TRACE:
+                cur, peak = tracemalloc.get_traced_memory()
+                top = tracemalloc.take_snapshot().statistics("lineno")[:6]
+                log.info("MEM python=%.0f MB; top: %s", cur / 1e6,
+                         " | ".join(f"{t.traceback[0].filename.split('/')[-1]}:{t.traceback[0].lineno} {t.size / 1e6:.1f}MB x{t.count}"
+                                    for t in top))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("MEM log failed: %s", e)
+        await asyncio.sleep(MEM_LOG_S)
+
+
 @app.on_event("startup")
 async def startup():
     init_db()
-    for h in CAL_HEIGHTS:
-        queue_calibration(h)
+    asyncio.create_task(mem_loop())
     if ACCESS_TOKEN:
         asyncio.create_task(catalog_loop())
 
@@ -923,7 +958,7 @@ def health():
     with db() as conn:
         ready = conn.execute("SELECT COUNT(*) c FROM print_jobs WHERE state='READY'").fetchone()["c"]
     since = round(time.time() - PRINTER["last_poll"]) if PRINTER["last_poll"] else None
-    return {"ok": True, "ready_jobs": ready, "width_dots": PRINT_WIDTH, "label_height_dots": LABEL_HEIGHT,
+    return {"ok": True, "ready_jobs": ready, "rss_mb": round(rss_mb()), "width_dots": PRINT_WIDTH, "label_height_dots": LABEL_HEIGHT,
             "version": VERSION,
             "printer_online": since is not None and since < 30,
             "printer_last_poll_s": since,
