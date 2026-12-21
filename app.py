@@ -1,8 +1,9 @@
 """Speed Bar: Square -> Star TSP100IV SK label engine (CloudPRNT).
 
 Label layout (40 mm linerless roll, printer "Printable Area" = 32 mm):
-  line 1  "1/3" at the left edge, customer name centred, WARM / ICED at the right edge
-  line 2  short rotating message, italic; extras, notes and toppings at the right (then no message if both do not fit)
+  line 1  "1/3" at the left edge, customer name centred
+  line 2  short rotating message, italic, always centred
+  WARM / ICED and the extras / toppings float to whatever space is empty (see render_label)
   line 3  drink instructions, one line, FIXED HEIGHT (long orders get narrower letters):
           1/2|3/4 full -> ST|W -> [milk] (white on black, nothing for Full Cream)
           -> syrup (C/V/H) -> D (decaf, underlined) -> drink (C, F, L, SB, PL, LB ...)
@@ -36,7 +37,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -598,80 +599,66 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
                  extras: Optional[list[str]] = None, count: Optional[str] = None,
                  tops: Optional[list[str]] = None) -> bytes:
     """Compact label, three lines (the printer adds about 8.5 mm of blank paper on its own):
-    Line 1: "2/3" small at the left edge, name centred in the free space, WARM / ICED at the right edge.
-    Line 2: message, then extras and toppings (HERE, BYO, NOFRO, CIN...) at the right; if both do not fit, no message.
-    Line 3: drink instructions, fixed height."""
-    img = Image.new("L", (PRINT_WIDTH, LABEL_HEIGHT), 255)
+    Line 1: "2/3" small at the left edge, name centred.
+    Line 2: message, always centred on the full width.
+    Line 3: drink instructions, fixed height.
+    WARM / ICED and the extras / toppings (HERE, BYO, NOFRO, CIN...) have no fixed place: each one goes to the
+    empty space that is free, in this order:
+      WARM / ICED       -> drink line (right, then left; the drink line moves aside if that makes room)
+                           -> message line -> name line.
+      extras / toppings -> message line (right, then left) -> drink line -> name line.
+    Last resort: the name gets narrower for WARM / ICED; the message is dropped for the extras."""
+    W = PRINT_WIDTH
+    GAP = 10                               # clear space between a floating item and the centred text
+    img = Image.new("L", (W, LABEL_HEIGHT), 255)
     d = ImageDraw.Draw(img)
+
+    def box(text, font):
+        l, t, r, b = d.textbbox((0, 0), text, font=font, anchor="ls")
+        return l, t, r, b, r - l
+
+    # ---- line 1: count + name (geometry)
     rl, rt, rr, rb = d.textbbox((0, 0), "JAMIE", font=_f(NAME_FONT, NAME_MAX), anchor="ls")
-    name_base = TOP_MARGIN - rt            # baseline of the name line
-    y = name_base + rb                     # the name line always keeps its space
-    left = right = 0
+    name_base = TOP_MARGIN - rt
+    y = name_base + rb
+    count_w = 0
     if count:
         cf = _f(BODY_FONT, COUNT_SIZE)
-        cl, ct, cr, cb = d.textbbox((0, 0), count, font=cf, anchor="ls")
-        d.text((-cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")   # flush left
-        left = (cr - cl) + 6
-    tf = _f(BODY_FONT, TEMP_SIZE)
-    if temp:                               # WARM / ICED: top right corner, on the name's baseline
-        tl, tt, tr, tb = d.textbbox((0, 0), temp, font=tf, anchor="ls")
-        d.text((PRINT_WIDTH - (tr - tl) - tl, name_base), temp, font=tf, fill=0, anchor="ls")
-        right = (tr - tl) + 6
-    if name:
-        room = PRINT_WIDTH - left - right  # name centred between the count and WARM / ICED
+        cl, ct, cr, cb, cw = box(count, cf)
+        d.text((-cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")
+        count_w = cw + 6
+
+    def fit_name(room):
         size = NAME_MAX
-        while size > 16 and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > room:
+        while size > 16 and box(name, _f(NAME_FONT, size))[4] > room:
             size -= 1
-        nf = _f(NAME_FONT, size)
-        nl, nt, nr, nb = d.textbbox((0, 0), name, font=nf, anchor="ls")
-        d.text((left + (room - (nr - nl)) // 2 - nl, name_base), name, font=nf, fill=0, anchor="ls")
+        return _f(NAME_FONT, size)
 
-    # line 2: message + extras and toppings (this line always keeps its space, so the drink line never moves)
-    parts = []                             # (text, font)
-    tops_text = " ".join(list(extras or []) + list(tops or []))
-    tpf = _f(BODY_FONT, TOP_SIZE)
-    if tops_text:
-        while tpf.size > 12 and d.textbbox((0, 0), tops_text, font=tpf, anchor="ls")[2] > PRINT_WIDTH:
-            tpf = _f(BODY_FONT, tpf.size - 1)
+    nf = fit_name(W - 2 * count_w) if name else None
+    name_w = box(name, nf)[4] if name else 0
+
+    # ---- line 2: message (geometry)
+    mf = _f(MSG_FONT, MSG_SIZE)
     if message:
-        mf = _f(MSG_FONT, MSG_SIZE)
-        mw = d.textbbox((0, 0), message, font=mf, anchor="ls")[2]
-        tw = d.textbbox((0, 0), tops_text, font=tpf, anchor="ls")[2] + 8 + EDGE if tops_text else 0
-        if mw + tw <= PRINT_WIDTH:
-            parts.append((message, mf))
-        elif not tops_text:
-            while mf.size > 12 and d.textbbox((0, 0), message, font=mf, anchor="ls")[2] > PRINT_WIDTH:
-                mf = _f(MSG_FONT, mf.size - 1)
-            parts.append((message, mf))
-    if tops_text:
-        parts.append((tops_text, tpf))
+        while mf.size > 12 and box(message, mf)[4] > W:
+            mf = _f(MSG_FONT, mf.size - 1)
+    msg_w = box(message, mf)[4] if message else 0
     ml, mt, mr, mb = d.textbbox((0, 0), "Hg", font=_f(MSG_FONT, MSG_SIZE), anchor="ls")
-    base = y + MSG_GAP - mt
-    if parts:
-        boxes = [d.textbbox((0, 0), t, font=f, anchor="ls") for t, f in parts]
-        right_edge = PRINT_WIDTH
-        if tops_text:                      # extras and toppings always flush right
-            t_, f_ = parts[-1]
-            b = boxes[-1]
-            right_edge = PRINT_WIDTH - EDGE - (b[2] - b[0])
-            d.text((right_edge - b[0], base), t_, font=f_, fill=0, anchor="ls")
-            right_edge -= 8
-        if parts[0][1] is not tpf:         # message centred in the space that is left
-            t_, f_ = parts[0]
-            b = boxes[0]
-            d.text(((right_edge - (b[2] - b[0])) // 2 - b[0], base), t_, font=f_, fill=0, anchor="ls")
-    y = base + mb
+    msg_base = y + MSG_GAP - mt
+    y = msg_base + mb
 
+    # ---- line 3: drink (geometry)
     top = y + BODY_GAP
     slot = max(20, LABEL_HEIGHT - BOTTOM_MARGIN - top)
-    line_h = min(slot, MAX_LINE_H)                     # fixed height, with a ceiling
-    slot_top, top = top, top + (slot - line_h) // 2    # line centred in its space
-
+    line_h = min(slot, MAX_LINE_H)
+    top = top + (slot - line_h) // 2
     main = [s_ for s_ in segs if not s_.get("sub")]
-    sugar = " ".join(s_["text"] for s_ in segs if s_.get("sub"))   # sugar / Equal: small like WARM
+    sugar = " ".join(s_["text"] for s_ in segs if s_.get("sub"))
     sf = _f(BODY_FONT, TEMP_SIZE)
     sb = d.textbbox((0, 0), sugar, font=sf, anchor="ls") if sugar else None
     sugar_w = (sb[2] - sb[0]) + SEG_GAP if sugar else 0
+    ims, widths, small, small_w = [], [], {}, 0
+    baseline = top + line_h
     if main:
         stretch = [s_ for s_ in main if not s_.get("dash")]
         small = {id(s_): _seg_images([s_], DASH_SIZE) for s_ in main if s_.get("dash")}
@@ -680,17 +667,93 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
             ims, h0, asc0 = _seg_images(stretch, BODY_BASE)
             sy = line_h / h0
             natural = sum(im.width for im in ims)
-            room = PRINT_WIDTH - SEG_GAP * (len(main) - 1) - sugar_w - small_w
+            room = W - SEG_GAP * (len(main) - 1) - sugar_w - small_w
             sx = min(sy / MIN_STRETCH, room / natural)
             widths = [max(1, int(round(im.width * sx))) for im in ims]
             baseline = top + int(round(asc0 * sy))
         else:
-            ims, widths, baseline = [], [], top + int(line_h * 0.7)
-        total = sum(widths) + small_w + SEG_GAP * (len(main) - 1) + sugar_w
-        x = (PRINT_WIDTH - total) // 2                 # the whole line is centred
+            baseline = top + int(line_h * 0.7)
+        drink_w = sum(widths) + small_w + SEG_GAP * (len(main) - 1) + sugar_w
+    else:
+        drink_w = sugar_w
+
+    # ---- floating items: find the free space
+    tf = _f(BODY_FONT, TEMP_SIZE)
+    tpf = _f(BODY_FONT, TOP_SIZE)
+    side_text = " ".join(list(extras or []) + list(tops or []))
+    centred = {1: name_w, 2: msg_w, 3: drink_w}
+    left_fixed = {1: count_w, 2: 0, 3: 0}          # the count already sits at the left of line 1
+    used = {(n, sd): 0 for n in (1, 2, 3) for sd in ("L", "R")}
+    placed = []                                     # (text, font, line, side)
+
+    def free(line, sd):
+        """Width still empty on that side of a line while its text stays centred on the full width."""
+        cw_ = centred[line]
+        if cw_ == 0:                               # nothing centred there: the whole line, minus what is used
+            other = "L" if sd == "R" else "R"
+            return W - left_fixed[line] - used[(line, other)] - used[(line, sd)]
+        half = (W - cw_) // 2 - GAP
+        if sd == "L":
+            half -= left_fixed[line]
+        return half - used[(line, sd)]
+
+    def try_place(text, font, order, movable=True):
+        w = box(text, font)[4]
+        for line, sd in order:
+            if w <= free(line, sd):
+                used[(line, sd)] += w + 6
+                placed.append((text, font, line, sd))
+                return True
+        if movable and (3, "R") in order:           # the drink line moves aside when the total room is enough
+            if drink_w + GAP + w + used[(3, "L")] + used[(3, "R")] <= W:
+                used[(3, "R")] += w + 6
+                placed.append((text, font, 3, "R"))
+                return True
+        return False
+
+    narrow_name = False
+    if temp and not try_place(temp, tf, [(3, "R"), (3, "L"), (2, "R"), (2, "L"), (1, "R")]):
+        used[(1, "R")] += box(temp, tf)[4] + 6      # last resort: beside the name, which gets narrower
+        placed.append((temp, tf, 1, "R"))
+        narrow_name = True
+    if side_text:
+        while tpf.size > 12 and box(side_text, tpf)[4] > W:
+            tpf = _f(BODY_FONT, tpf.size - 1)
+        if not try_place(side_text, tpf, [(2, "R"), (2, "L"), (3, "R"), (3, "L"), (1, "R")], movable=True):
+            message, msg_w, centred[2] = "", 0, 0    # last resort: no message, extras at the right of that line
+            if box(side_text, tpf)[4] <= free(2, "R"):
+                used[(2, "R")] += box(side_text, tpf)[4] + 6
+                placed.append((side_text, tpf, 2, "R"))
+            else:
+                placed.append((side_text, tpf, 2, "R"))
+
+    # ---- draw line 1
+    if name:
+        if narrow_name:
+            lo, hi = count_w, W - used[(1, "R")]
+            nf = fit_name(hi - lo - 4)
+            nl, nt, nr, nb, nw = box(name, nf)
+            d.text((lo + (hi - lo - nw) // 2 - nl, name_base), name, font=nf, fill=0, anchor="ls")
+        else:
+            nl, nt, nr, nb, nw = box(name, nf)
+            d.text(((W - nw) // 2 - nl, name_base), name, font=nf, fill=0, anchor="ls")
+
+    # ---- draw line 2: the message is always centred on the full width
+    if message:
+        l_, t_, r_, b_, w_ = box(message, mf)
+        d.text(((W - w_) // 2 - l_, msg_base), message, font=mf, fill=0, anchor="ls")
+
+    # ---- draw line 3
+    resL, resR = used[(3, "L")], used[(3, "R")]
+    x = (W - drink_w) // 2
+    if x < resL + (GAP if resL else 0) or x + drink_w > W - resR - (GAP if resR else 0):
+        lo = resL + (GAP if resL else 0)            # not enough room when centred: centre in what is left
+        hi = W - resR - (GAP if resR else 0)
+        x = lo + max(0, (hi - lo - drink_w) // 2)
+    if main:
         big = iter(zip(ims, widths))
         for s_ in main:
-            if s_.get("dash"):                         # small, sitting on the same baseline
+            if s_.get("dash"):
                 (sim,), _, sasc = small[id(s_)]
                 img.paste(sim, (x, baseline - sasc))
                 x += sim.width + SEG_GAP
@@ -701,7 +764,20 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
         if sugar:
             d.text((x - sb[0], baseline + SUGAR_DROP), sugar, font=sf, fill=0, anchor="ls")
     elif sugar:
-        d.text(((PRINT_WIDTH - (sb[2] - sb[0])) // 2 - sb[0], top + line_h // 2), sugar, font=sf, fill=0, anchor="ls")
+        d.text((x - sb[0], top + line_h // 2), sugar, font=sf, fill=0, anchor="ls")
+
+    # ---- draw the floating items
+    bases = {1: name_base, 2: msg_base, 3: baseline}
+    edge = {(n, sd): 0 for n in (1, 2, 3) for sd in ("L", "R")}
+    for text, font, line, sd in placed:
+        l_, t_, r_, b_, w_ = box(text, font)
+        if sd == "R":
+            xx = W - edge[(line, "R")] - w_ - l_
+        else:
+            xx = left_fixed[line] + edge[(line, "L")] - l_
+        d.text((xx, bases[line]), text, font=font, fill=0, anchor="ls")
+        edge[(line, sd)] += w_ + 6
+
     buf = io.BytesIO()
     img.convert("1", dither=Image.NONE).save(buf, format="PNG")
     return buf.getvalue()
