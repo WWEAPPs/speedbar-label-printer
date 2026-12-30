@@ -106,8 +106,10 @@ Do not tune them by guessing. Print a calibration sample first.
 
 Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 276; "Top Margin" = 5 mm, the minimum):
 
-1. `1/3`, `2/3`... flush left when the same bill has several hot drinks; customer name centred
-   (ticket name, pickup recipient, or the Square customer's first name; blank if none).
+1. Size badge in the top left corner: `R` (regular) or `L` (large), white on a black disc, taken from the size word
+   in the Square item name; drinks with a single size have none. Then `1/3`, `2/3`... when the same bill has several
+   hot drinks; customer name in the middle (ticket name, pickup recipient, or the Square customer's first name;
+   blank if none). A name too long for the space left is made smaller, then cut.
 2. Short rotating message (`MESSAGES` in `app.py`), then toppings flush right
    (`NOC`, `XCHOC`, `CHOC`, `CIN`, `NOFRO`, `XFRO`). If both do not fit, only the toppings print.
 3. Drink instructions, centred, one line with a fixed height capped at about 7 mm (long orders get narrower letters, not smaller ones):
