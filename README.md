@@ -142,5 +142,10 @@ Speed:
 - Square notifies each payment twice; the second notice is ignored.
 - The logs show `SALE ...` (labels queued, ms, seconds after payment) and `PRINTED ...` (seconds after payment).
 - Printer polling time: 2 seconds (printer web configuration, CloudPRNT).
+- `/health` has a `timing` block: for the last sales, how long Square's notice took after the payment, our own work,
+  the wait for the printer and the total, each with median, 90th percentile and worst case.
+- Probe (measure only, printing does not use it): the service also asks Square for new payments every `PROBE_POLL_S`
+  seconds (default 1; 0 turns it off) to compare with the notice; it stops by itself `PROBE_HOURS` (default 72) after
+  the service starts. `timing.asking_would_save` is the time that asking would have saved on each sale.
 
 Fonts (DejaVu, free licence) are included in the repository so the server does not depend on system fonts.
