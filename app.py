@@ -80,6 +80,8 @@ BODY_GAP = 7
 LINE_GAP = 10
 TEMP_SIZE = 22
 COUNT_SIZE = 20       # "1/3" top left, about 2 mm tall
+SIZE_DIAM = 26        # R / L size badge, top left corner: a black disc as tall as the name's capitals (about 3 mm)
+SIZE_LETTER = 22      # the white letter inside it, about 2 mm tall
 TOP_SIZE = 20         # toppings after the message (NOFRO, CIN...)
 EDGE = 3              # tiny margin for "1/3" (left) and toppings (right)
 BOTTOM_MARGIN = 10    # room under the drink line for the lowered sugar / Equal
@@ -445,6 +447,15 @@ DRINKS = [
 
 
 KNOWN_HOT = {code for _, code in DRINKS}
+SIZE_LETTERS = {"REG": "R", "REGULAR": "R", "LARGE": "L", "LRG": "L", "LG": "L"}
+
+
+def size_letter(item_name: str) -> Optional[str]:
+    """"R" or "L" when the Square item name carries a size word; None for drinks with a single size."""
+    for w in re.split(r"[\s()]+", norm(item_name)):
+        if w in SIZE_LETTERS:
+            return SIZE_LETTERS[w]
+    return None
 
 
 def drink_code(item_name: str, variation_name: str = "") -> tuple[str, bool]:
@@ -612,9 +623,10 @@ def _seg_images(segs, size):
 
 def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] = None,
                  extras: Optional[list[str]] = None, count: Optional[str] = None,
-                 tops: Optional[list[str]] = None) -> bytes:
+                 tops: Optional[list[str]] = None, size: Optional[str] = None) -> bytes:
     """Compact label, three lines (the printer adds about 8.5 mm of blank paper on its own):
-    Line 1: "2/3" small at the left edge, name centred in the free space, WARM / ICED at the right edge.
+    Line 1: size badge (R / L, white on a black disc) in the top left corner, then "2/3" small, the name in the
+    middle of the label (or of the free space when something is in the way), WARM / ICED at the right edge.
     Line 2: message, then extras and toppings (HERE, BYO, NOFRO, CIN...) at the right; if both do not fit, no message.
     Line 3: drink instructions, fixed height."""
     img = Image.new("L", (PRINT_WIDTH, LABEL_HEIGHT), 255)
@@ -623,24 +635,40 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
     name_base = TOP_MARGIN - rt            # baseline of the name line
     y = name_base + rb                     # the name line always keeps its space
     left = right = 0
-    if count:
+    if size:                               # R / L: white letter on a black disc, flush with the top left corner
+        top0 = max(0, name_base - SIZE_DIAM)
+        d.ellipse([0, top0, SIZE_DIAM - 1, top0 + SIZE_DIAM - 1], fill=0)
+        zf = _f(BODY_FONT, SIZE_LETTER)
+        zl, zt, zr, zb = d.textbbox((0, 0), size, font=zf, anchor="ls")
+        d.text((round(SIZE_DIAM / 2 - (zl + zr) / 2), round(top0 + SIZE_DIAM / 2 - (zt + zb) / 2)), size,
+               font=zf, fill=255, anchor="ls")
+        left = SIZE_DIAM + 4
+    if count:                              # "2/3" right after the badge, or flush left without one
         cf = _f(BODY_FONT, COUNT_SIZE)
         cl, ct, cr, cb = d.textbbox((0, 0), count, font=cf, anchor="ls")
-        d.text((-cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")   # flush left
-        left = (cr - cl) + 6
+        d.text((left - cl, TOP_MARGIN - ct), count, font=cf, fill=0, anchor="ls")
+        left += (cr - cl) + 6
+    elif size:
+        left += 2
     tf = _f(BODY_FONT, TEMP_SIZE)
     if temp:                               # WARM / ICED: top right corner, on the name's baseline
         tl, tt, tr, tb = d.textbbox((0, 0), temp, font=tf, anchor="ls")
         d.text((PRINT_WIDTH - (tr - tl) - tl, name_base), temp, font=tf, fill=0, anchor="ls")
         right = (tr - tl) + 6
     if name:
-        room = PRINT_WIDTH - left - right  # name centred between the count and WARM / ICED
-        size = NAME_MAX
-        while size > 16 and d.textbbox((0, 0), name, font=_f(NAME_FONT, size), anchor="ls")[2] > room:
-            size -= 1
-        nf = _f(NAME_FONT, size)
+        room = PRINT_WIDTH - left - right  # what the badge, the count and WARM / ICED leave free
+        nsize = NAME_MAX
+        while nsize > 14 and d.textbbox((0, 0), name, font=_f(NAME_FONT, nsize), anchor="ls")[2] > room:
+            nsize -= 1
+        nf = _f(NAME_FONT, nsize)
+        while len(name) > 3 and d.textbbox((0, 0), name, font=nf, anchor="ls")[2] > room:
+            name = name[:-1]               # still too long at the smallest size: cut it, never print over the corners
         nl, nt, nr, nb = d.textbbox((0, 0), name, font=nf, anchor="ls")
-        d.text((left + (room - (nr - nl)) // 2 - nl, name_base), name, font=nf, fill=0, anchor="ls")
+        nw = nr - nl
+        nx = (PRINT_WIDTH - nw) // 2           # in the middle of the label...
+        if nx < left or nx + nw > PRINT_WIDTH - right:
+            nx = left + (room - nw) // 2       # ...or of the free space when something is in the way
+        d.text((nx - nl, name_base), name, font=nf, fill=0, anchor="ls")
 
     # line 2: message + extras and toppings (this line always keeps its space, so the drink line never moves)
     parts = []                             # (text, font)
@@ -807,6 +835,7 @@ async def labels_for_order(order: dict) -> list[dict]:
             if not note or drink_code(note)[0] not in KNOWN_HOT:
                 continue                      # custom amount: label only if its note names a hot drink
             segs, temp, extras, tops = [{"text": note[:24]}], None, [], []
+            size = None
         else:
             cats = cats_by_var.get(cat_id)
             if isinstance(cats, set) and (cats & NO_LABEL_CATEGORIES):
@@ -827,8 +856,9 @@ async def labels_for_order(order: dict) -> list[dict]:
                 mods.append({"name": m.get("name") or "", "list_name": list_name, "is_milk": is_milk,
                              "qty": m.get("quantity")})
             segs, temp, extras, tops = build_label(item, mods)
+            size = size_letter(item.get("name") or "")
         out.append({"line_uid": line_uid, "qty": qty, "name": name, "segs": segs, "temp": temp, "extras": extras,
-                    "tops": tops})
+                    "tops": tops, "size": size})
     return out
 
 
@@ -847,7 +877,7 @@ async def make_jobs_from_order(order: dict, pay_epoch: Optional[float] = None) -
     new = 0
     for lab, unit, count in label_units(await labels_for_order(order)):
         png = render_label(lab["name"], random.choice(MESSAGES), lab["segs"], lab["temp"], lab["extras"], count,
-                           lab.get("tops"))
+                           lab.get("tops"), lab.get("size"))
         job_id = str(uuid.uuid4())
         with db() as conn:
             added = conn.execute(
@@ -995,11 +1025,11 @@ SAMPLE = [{"text": "¾"}, {"text": "ST"}, {"text": "SOY", "milk": True}, {"text"
           {"text": "D", "underline": True}, {"text": "C"}, {"text": "3", "sub": True}]
 
 
-SAMPLE_LABELS = [   # name, message, instructions, WARM/ICED, extras, count, toppings
-    ("JAMIE", "Have a great day!", [{"text": "F"}], None, None, None, None),
+SAMPLE_LABELS = [   # name, message, instructions, WARM/ICED, extras, count, toppings, size
+    ("JAMIE", "Have a great day!", [{"text": "F"}], None, None, None, None, "R"),
     ("JAMIE", "Enjoy your coffee!", SAMPLE, "WARM", ["HERE"], None, None),
     ("CHRISTOPHER", "Make it a good one!", [{"text": "SOY", "milk": True}, {"text": "L"}, {"text": "2", "sub": True}],
-     "ICED", None, "2/3", None),
+     "ICED", None, "2/3", None, "L"),
     ("MARIA", "You've got this!", [{"text": "C"}, {"text": "!"}], "WARM", ["HERE", "BYO"], "1/3", ["NOC", "CIN"]),
 ]
 
@@ -1013,8 +1043,10 @@ def queue_samples():
 
 
 @app.get("/preview")
-def preview(name: str = "JAMIE", msg: str = "Have a great day!", temp: str = "WARM", count: str = ""):
-    return Response(content=render_label(name.upper(), msg, SAMPLE, temp or None, None, count or None),
+def preview(name: str = "JAMIE", msg: str = "Have a great day!", temp: str = "WARM", count: str = "",
+            size: str = ""):
+    return Response(content=render_label(name.upper(), msg, SAMPLE, temp or None, None, count or None, None,
+                                         size.upper()[:1] or None),
                     media_type="image/png")
 
 
@@ -1074,7 +1106,7 @@ async def admin_recent(key: str = "", n: int = 8):
                           for li in o.get("line_items") or [])
         labs = await labels_for_order(o)
         imgs = "".join(
-            f'<img src="data:image/png;base64,{base64.b64encode(render_label(l["name"], "Have a great day!", l["segs"], l["temp"], l["extras"], c, l.get("tops"))).decode()}">'
+            f'<img src="data:image/png;base64,{base64.b64encode(render_label(l["name"], "Have a great day!", l["segs"], l["temp"], l["extras"], c, l.get("tops"), l.get("size"))).decode()}">'
             for l, _, c in label_units(labs)) or "<p><i>no label</i></p>"
         html.append(f'<div class="o"><b>{(o.get("created_at") or "")[:16]} {o.get("state", "")}</b><br><small>{items}</small><br>{imgs}</div>')
     return _page("Recent orders", "".join(html))
