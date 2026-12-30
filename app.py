@@ -78,7 +78,7 @@ MSG_SIZE = 20
 MSG_GAP = 5             # name -> message
 BODY_GAP = 7
 LINE_GAP = 10
-TEMP_SIZE = 22
+TEMP_SIZE = 22        # sugar / Equal next to the drink line
 COUNT_SIZE = 20       # "1/3" top left, about 2 mm tall
 SIZE_DIAM = 26        # R / L size badge, top left corner: a black disc as tall as the name's capitals (about 3 mm)
 SIZE_LETTER = 22      # the white letter inside it, about 2 mm tall
@@ -650,8 +650,8 @@ def render_label(name: str, message: str, segs: list[dict], temp: Optional[str] 
         left += (cr - cl) + 6
     elif size:
         left += 2
-    tf = _f(BODY_FONT, TEMP_SIZE)
-    if temp:                               # WARM / ICED: top right corner, on the name's baseline
+    tf = _f(BODY_FONT, COUNT_SIZE)
+    if temp:                               # WARM / ICED: top right corner, on the name's baseline, the size of the count
         tl, tt, tr, tb = d.textbbox((0, 0), temp, font=tf, anchor="ls")
         d.text((PRINT_WIDTH - (tr - tl) - tl, name_base), temp, font=tf, fill=0, anchor="ls")
         right = (tr - tl) + 6
