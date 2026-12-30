@@ -409,8 +409,8 @@ def norm(s: str) -> str:
 
 FILL = {"3/4 FULL": "¾", "1/2 FULL": "½"}
 STRENGTH = {"STRONG": "ST", "WEAK": "W", "ST": "ST", "W": "W"}   # "SB Temporal" uses ST / W
-# extra shots each modifier adds; the label prints the total of the drink: ST, 2 ST, 3 ST
-SHOTS = {"STRONG": 1, "ST": 1, "1 XTRA SHOT": 1, "2 XTRA SHOTS": 2, "2 ST": 2}
+# extra shots each modifier adds; the label prints the total of the drink: ST, 2ST, 3ST
+SHOTS = {"STRONG": 1, "ST": 1, "1 XTRA SHOT": 1, "2 XTRA SHOTS": 2, "2 ST": 2, "2ST": 2}
 SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "HZ", "C": "C", "V": "V", "HZ": "HZ"}
 # toppings / froth: small, raised, just left of the drink
 TOPPINGS = {"NO CHOCO ON TOP": "NOC", "EXTRA CHOCO ON TOP": "XCHOC", "CHOCO ON TOP": "CHOC",
@@ -508,7 +508,7 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
             extras.append(EXTRAS.get(n, n))
 
     if shots:
-        strength = "ST" if shots == 1 else f"{shots} ST"
+        strength = "ST" if shots == 1 else f"{shots}ST"   # the number is glued to ST: 2ST, 3ST
     if "DOUBLE ESPRESSO" in norm(item.get("name")):
         strength = strength or "ST"     # a double espresso is written ST SB
 
