@@ -122,6 +122,8 @@ Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 2
 Rules:
 - Only hot drinks get a label: items in `LABEL_CATEGORIES` (default: SB Hot Coffee, SB Hot Drinks, SB Hot Tea).
   If the catalog cannot be read, only known drink names print. Custom amounts print only if their note names a drink.
+- Catering never gets a label: items in `NO_LABEL_CATEGORIES` (default: SB Catering) are skipped, even when they are
+  also in a hot-drink category. Catering is rung up after the drinks are made.
 - Payments older than `MAX_PAYMENT_AGE_MIN` (default 10) are ignored, so old orders never print after a restart.
 - Size (Reg / Large) is not printed.
 
