@@ -128,6 +128,8 @@ Rules:
   If the catalog cannot be read, only known drink names print. Custom amounts print only if their note names a drink.
 - Catering never gets a label: items in `NO_LABEL_CATEGORIES` (default: SB Catering) are skipped, even when they are
   also in a hot-drink category. Catering is rung up after the drinks are made.
+- A drink with the `HERE` modifier never gets a label (`NO_LABEL_MODIFIERS`, default: HERE): it is drunk in the shop,
+  so Square prints a paper docket for it instead (a printer profile routed by that modifier).
 - Payments older than `MAX_PAYMENT_AGE_MIN` (default 10) are ignored, so old orders never print after a restart.
 - Size (Reg / Large) is not printed.
 

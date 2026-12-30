@@ -36,7 +36,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -59,6 +59,11 @@ LABEL_CATEGORIES = {
 # Catering is rung up for payment after the drinks are made, so its labels would be wasted.
 NO_LABEL_CATEGORIES = {
     x.strip().upper() for x in os.getenv("NO_LABEL_CATEGORIES", "SB Catering").split(",") if x.strip()
+}
+# A drink with one of these modifiers gets no label: "HERE" is drunk in the shop, in a cup that takes no label.
+# Square prints a paper docket for it instead (printer profile routed by that modifier).
+NO_LABEL_MODIFIERS = {
+    x.strip().upper() for x in os.getenv("NO_LABEL_MODIFIERS", "HERE").split(",") if x.strip()
 }
 # Payments older than this are ignored, so a restart or a printer that was off never prints old orders.
 MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
@@ -942,6 +947,8 @@ async def labels_for_order(order: dict) -> list[dict]:
             cats = cats_by_var.get(cat_id)
             if isinstance(cats, set) and (cats & NO_LABEL_CATEGORIES):
                 continue                      # catering buttons: no label
+            if any(norm(m.get("name")) in NO_LABEL_MODIFIERS for m in item.get("modifiers") or []):
+                continue                      # "HERE": paper docket from Square, no label
             if LABEL_CATEGORIES:
                 if isinstance(cats, set):
                     if not (cats & LABEL_CATEGORIES):
