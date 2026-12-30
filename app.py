@@ -55,6 +55,11 @@ LABEL_CATEGORIES = {
         "SB Hot Coffee,SB Hot Drinks,SB Hot Tea",   # hot drinks only
     ).split(",") if x.strip()
 }
+# Items in these Square categories never get a label, whatever else they are in.
+# Catering is rung up for payment after the drinks are made, so its labels would be wasted.
+NO_LABEL_CATEGORIES = {
+    x.strip().upper() for x in os.getenv("NO_LABEL_CATEGORIES", "SB Catering").split(",") if x.strip()
+}
 # Payments older than this are ignored, so a restart or a printer that was off never prints old orders.
 MAX_PAYMENT_AGE_MIN = float(os.getenv("MAX_PAYMENT_AGE_MIN", "10"))
 # Paper test: while the clock is before this moment (epoch seconds, UTC), a few sample labels are queued at start-up.
@@ -803,8 +808,10 @@ async def labels_for_order(order: dict) -> list[dict]:
                 continue                      # custom amount: label only if its note names a hot drink
             segs, temp, extras, tops = [{"text": note[:24]}], None, [], []
         else:
+            cats = cats_by_var.get(cat_id)
+            if isinstance(cats, set) and (cats & NO_LABEL_CATEGORIES):
+                continue                      # catering buttons: no label
             if LABEL_CATEGORIES:
-                cats = cats_by_var.get(cat_id)
                 if isinstance(cats, set):
                     if not (cats & LABEL_CATEGORIES):
                         continue              # food, cold drinks, etc.
