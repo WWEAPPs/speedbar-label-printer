@@ -409,6 +409,8 @@ def norm(s: str) -> str:
 
 FILL = {"3/4 FULL": "¾", "1/2 FULL": "½"}
 STRENGTH = {"STRONG": "ST", "WEAK": "W", "ST": "ST", "W": "W"}   # "SB Temporal" uses ST / W
+# extra shots each modifier adds; the label prints the total of the drink: ST, 2 ST, 3 ST
+SHOTS = {"STRONG": 1, "ST": 1, "1 XTRA SHOT": 1, "2 XTRA SHOTS": 2, "2 ST": 2}
 SYRUP = {"CARAMEL": "C", "VANILLA": "V", "HAZELNUT": "HZ", "C": "C", "V": "V", "HZ": "HZ"}
 # toppings / froth: small, raised, just left of the drink
 TOPPINGS = {"NO CHOCO ON TOP": "NOC", "EXTRA CHOCO ON TOP": "XCHOC", "CHOCO ON TOP": "CHOC",
@@ -455,8 +457,9 @@ def drink_code(item_name: str, variation_name: str = "") -> tuple[str, bool]:
 
 def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str], list[str]]:
     """Segments for line 3, WARM/ICED, and extras for line 4.
-    mods: [{"name": str, "list_name": str, "is_milk": bool}]"""
+    mods: [{"name": str, "list_name": str, "is_milk": bool, "qty": Square modifier quantity (optional)}]"""
     fill, strength = None, None
+    shots = 0
     milks, syrups, sweets, extras, tops, dashes = [], [], [], [], [], []
     decaf = extra_hot = False
     temp = None
@@ -471,6 +474,12 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
             continue
         if n in FILL:
             fill = FILL[n]
+        elif n in SHOTS:
+            try:
+                times = max(1, int(float(m.get("qty") or 1)))
+            except (TypeError, ValueError):
+                times = 1
+            shots += SHOTS[n] * times
         elif n in STRENGTH:
             strength = STRENGTH[n]
         elif n in DECAF:
@@ -498,6 +507,8 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
         else:
             extras.append(EXTRAS.get(n, n))
 
+    if shots:
+        strength = "ST" if shots == 1 else f"{shots} ST"
     if "DOUBLE ESPRESSO" in norm(item.get("name")):
         strength = strength or "ST"     # a double espresso is written ST SB
 
@@ -806,7 +817,8 @@ async def labels_for_order(order: dict) -> list[dict]:
                 if isinstance(found, tuple):
                     mlid, list_name = found
                     is_milk = mlid in MILK_MODIFIER_LIST_IDS
-                mods.append({"name": m.get("name") or "", "list_name": list_name, "is_milk": is_milk})
+                mods.append({"name": m.get("name") or "", "list_name": list_name, "is_milk": is_milk,
+                             "qty": m.get("quantity")})
             segs, temp, extras, tops = build_label(item, mods)
         out.append({"line_uid": line_uid, "qty": qty, "name": name, "segs": segs, "temp": temp, "extras": extras,
                     "tops": tops})
