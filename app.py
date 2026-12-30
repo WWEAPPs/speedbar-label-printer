@@ -36,7 +36,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -171,7 +171,16 @@ CATALOG_LOADED_AT = 0.0
 CATALOG_REFRESH_S = 3 * 3600
 
 PRINTER = {"last_poll": 0.0, "status": ""}     # what the printer reported in its last poll
-JOB_T: dict[str, tuple] = {}                   # job id -> (payment epoch, queued epoch), for timing logs
+JOB_T: dict[str, tuple] = {}                   # job id -> (payment epoch, queued epoch, order id), for timing logs
+# Timing of each sale, to see where the seconds go (measure only; printing does not depend on any of this).
+# order id -> epoch seconds: pay (payment created), hook (Square's notice reached us), queued (labels ready),
+# sent (printer took the first label), printed (printer confirmed the last one), poll (the probe below saw it).
+TIMING: dict[str, dict] = {}
+TIMING_KEEP = 400
+# Probe: ask Square for new payments this often, only to compare with the notice. 0 = off.
+PROBE_POLL_S = float(os.getenv("PROBE_POLL_S", "1"))
+PROBE_HOURS = float(os.getenv("PROBE_HOURS", "72"))      # the probe stops by itself this long after the service starts
+PROBE = {"asks": 0, "errors": 0, "last_error": "", "last_ms": None, "running": False}
 
 
 def client() -> httpx.AsyncClient:
@@ -231,6 +240,88 @@ async def catalog_loop():
             await asyncio.sleep(60)
 
 
+def timing(order_id: str) -> dict:
+    rec = TIMING.get(order_id)
+    if rec is None:
+        rec = TIMING[order_id] = {}
+        while len(TIMING) > TIMING_KEEP:
+            TIMING.pop(next(iter(TIMING)))
+    return rec
+
+
+async def probe_loop():
+    """Measure only: how soon a finished payment can be read from Square by asking, compared with its notice."""
+    seen: dict[str, float] = {}
+    primed = False
+    stop_at = time.time() + PROBE_HOURS * 3600
+    PROBE["running"] = True
+    while time.time() < stop_at:
+        try:
+            await asyncio.sleep(PROBE_POLL_S)
+            begin = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+            path = f"/v2/payments?begin_time={begin}&sort_order=DESC&limit=20"
+            if LOCATION_ID:
+                path += f"&location_id={LOCATION_ID}"
+            t0 = time.time()
+            data = await square_get(path)
+            now = time.time()
+            PROBE["asks"] += 1
+            PROBE["last_ms"] = round((now - t0) * 1000)
+            for pay in data.get("payments") or []:
+                pid = pay.get("id")
+                if pay.get("status") != "COMPLETED" or not pid or pid in seen:
+                    continue
+                seen[pid] = now
+                if primed and pay.get("order_id"):     # payments from before the first ask have no honest time
+                    rec = timing(pay["order_id"])
+                    rec.setdefault("pay", payment_epoch(pay))
+                    rec.setdefault("poll", now)
+            primed = True
+            if len(seen) > 3000:
+                for pid in sorted(seen, key=seen.get)[:1500]:
+                    seen.pop(pid, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                  # rate limit or network trouble: wait, never get in the way of printing
+            PROBE["errors"] += 1
+            PROBE["last_error"] = str(e)[:120]
+            await asyncio.sleep(30)
+    PROBE["running"] = False
+
+
+def _stats(vals) -> Optional[dict]:
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    return {"n": len(vals), "median_s": round(vals[len(vals) // 2], 1),
+            "p90_s": round(vals[min(len(vals) - 1, int(len(vals) * 0.9))], 1), "max_s": round(vals[-1], 1)}
+
+
+def timing_summary() -> dict:
+    recs = [(oid, r) for oid, r in TIMING.items() if r.get("pay")]
+
+    def gap(a, b):
+        return [r[a] - r[b] for _, r in recs if r.get(a) and r.get(b)]
+
+    def row(oid, r):
+        out = {"order": oid[-6:], "labels": r.get("labels")}
+        for key, a, b in (("notice_s", "hook", "pay"), ("work_s", "queued", "hook"), ("printer_wait_s", "sent", "queued"),
+                          ("total_s", "printed", "pay"), ("asking_s", "poll", "pay")):
+            out[key] = round(r[a] - r[b], 1) if r.get(a) and r.get(b) else None
+        return out
+
+    return {"sales": len(recs),
+            "notice_after_payment": _stats(gap("hook", "pay")),          # Square's notice (webhook)
+            "our_work": _stats(gap("queued", "hook")),                   # read the order, draw the labels
+            "printer_wait_first_label": _stats(gap("sent", "queued")),   # until the printer asks and takes it
+            "last_label_after_queued": _stats(gap("printed", "queued")),
+            "total_payment_to_last_label": _stats(gap("printed", "pay")),
+            "asking_sees_payment_after": _stats(gap("poll", "pay")),     # the probe: asking instead of waiting
+            "asking_would_save": _stats(gap("hook", "poll")),
+            "probe": dict(PROBE, every_s=PROBE_POLL_S),
+            "last": [row(oid, r) for oid, r in recs[-15:]]}
+
+
 def rss_mb() -> float:
     try:
         with open("/proc/self/status") as f:
@@ -276,6 +367,8 @@ async def startup():
         queue_samples()
     if ACCESS_TOKEN:
         asyncio.create_task(catalog_loop())
+        if PROBE_POLL_S > 0:
+            asyncio.create_task(probe_loop())
 
 
 @app.on_event("shutdown")
@@ -885,7 +978,7 @@ async def make_jobs_from_order(order: dict, pay_epoch: Optional[float] = None) -
                 (job_id, order.get("id", ""), lab["line_uid"], unit, png)).rowcount
         if added:
             new += 1
-            JOB_T[job_id] = (pay_epoch, time.time())
+            JOB_T[job_id] = (pay_epoch, time.time(), order.get("id", ""))
     return new
 
 
@@ -939,6 +1032,9 @@ async def square_webhook(request: Request):
             order = (await square_get(f"/v2/orders/{order_id}")).get("order") or {}
             pay_t = payment_epoch(payment)
             n = await make_jobs_from_order(order, pay_t)
+            rec = timing(order_id)
+            rec.setdefault("pay", pay_t)
+            rec.update(hook=t0, queued=time.time(), labels=n)
             log.info("SALE %s: %d label(s) queued in %d ms; %.1f s after payment",
                      (order_id or "")[-6:], n, (time.time() - t0) * 1000, (time.time() - pay_t) if pay_t else -1)
         mark_event(pay_key)
@@ -988,6 +1084,9 @@ async def cloudprnt_get(request: Request):
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
         conn.execute("UPDATE print_jobs SET state='SENT' WHERE id=?", (token,))
+    t = JOB_T.get(token)
+    if t and t[2] in TIMING:
+        TIMING[t[2]].setdefault("sent", time.time())
     return Response(content=row["png"], media_type="image/png")
 
 
@@ -1001,7 +1100,9 @@ async def cloudprnt_delete(request: Request):
             conn.execute("UPDATE print_jobs SET state='PRINTED', printed_at=CURRENT_TIMESTAMP WHERE id=?", (token,))
         t = JOB_T.pop(token, None)
         if t:
-            pay_t, queued_t = t
+            pay_t, queued_t, oid = t
+            if oid in TIMING:
+                TIMING[oid]["printed"] = time.time()
             log.info("PRINTED: %.1f s after payment (%.1f s waiting for the printer)",
                      (time.time() - pay_t) if pay_t else -1, time.time() - queued_t)
     return Response(status_code=200)
@@ -1018,7 +1119,8 @@ def health():
             "printer_online": since is not None and since < 30,
             "printer_last_poll_s": since,
             "printer_status": PRINTER["status"],
-            "catalog_loaded_min_ago": round((time.time() - CATALOG_LOADED_AT) / 60) if CATALOG_LOADED_AT else None}
+            "catalog_loaded_min_ago": round((time.time() - CATALOG_LOADED_AT) / 60) if CATALOG_LOADED_AT else None,
+            "timing": timing_summary()}
 
 
 SAMPLE = [{"text": "¾"}, {"text": "ST"}, {"text": "SOY", "milk": True}, {"text": "C"},
