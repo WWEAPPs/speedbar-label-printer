@@ -119,6 +119,8 @@ Label (40 mm roll; printer "Printable Area" = 34.5 mm and `PRINT_WIDTH_DOTS` = 2
    `PL` piccolo, `MAC` macchiato, `LB` long black, `CHAI`, `HC` hot chocolate, `MATCHA`, `MOCHA`, `MASALA`;
    teas `EBT`, `GT`, `PPT`, `CHAMOT`, `EGT`, `LGT`; others print their Square name),
    `!` extra hot, then sugar (number), Equal (`2eq`) or honey (`1H`) small and lowered, the size of WARM.
+   The same sweetener picked more than once adds up: `1 Sugar` + `2 Sugars` prints `3`, `1/2 Honey` + `2 Honey` prints `2½H`.
+   Sugar, Equal and honey are added separately.
 4. Extras and item notes on the left (`HERE`, `BYO`...), `WARM` or `ICED` on the right; 1 mm of paper below.
 
 Rules:

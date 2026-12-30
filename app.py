@@ -36,7 +36,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 
 API_VERSION = os.getenv("SQUARE_API_VERSION", "2026-08-19")
 SQUARE_BASE_URL = os.getenv("SQUARE_BASE_URL", "https://connect.squareup.com").rstrip("/")
@@ -569,7 +569,8 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
     mods: [{"name": str, "list_name": str, "is_milk": bool, "qty": Square modifier quantity (optional)}]"""
     fill, strength = None, None
     shots = 0
-    milks, syrups, sweets, extras, tops, dashes = [], [], [], [], [], []
+    milks, syrups, extras, tops, dashes = [], [], [], [], []
+    sweets: dict[str, float] = {}      # sugar "", Equal "eq", honey "H" -> total, in the order first seen
     decaf = extra_hot = False
     temp = None
 
@@ -611,8 +612,13 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
             milks.append(n)
         elif SWEET_RE.match(n):
             qty, kind = SWEET_RE.match(n).groups()
-            qty = "½" if qty == "1/2" else qty
-            sweets.append(qty + ("" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "H"))
+            try:
+                times = max(1, int(float(m.get("qty") or 1)))
+            except (TypeError, ValueError):
+                times = 1
+            mark = "" if kind.startswith("SUGAR") else "eq" if kind.startswith("EQUAL") else "H"
+            # the same sweetener picked more than once adds up: 1 Sugar + 2 Sugars prints 3
+            sweets[mark] = sweets.get(mark, 0) + (0.5 if qty == "1/2" else int(qty)) * times
         else:
             extras.append(EXTRAS.get(n, n))
 
@@ -638,8 +644,11 @@ def build_label(item: dict, mods: list[dict]) -> tuple[list[dict], Optional[str]
         segs.append({"text": code})
     if extra_hot:
         segs.append({"text": "!"})
-    for s in sweets:
-        segs.append({"text": s, "sub": True})
+    for mark, total in sweets.items():
+        whole = int(total)
+        amount = (str(whole) if whole else "") + ("½" if total - whole >= 0.5 else "")
+        if amount:
+            segs.append({"text": amount + mark, "sub": True})
     note = norm(item.get("note"))
     if note:
         extras.append(note[:30])
